@@ -32,9 +32,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..ledger import ledger_path
 from ...graph.agreement import any_parent_sets_conflict, independent_domains
 from ...graph.kb import canonical_display_name, normalize_slug
+from . import page_fetcher
 from .providers import (
     PRIMARY_HISTORY_DOMAINS,
     ProviderResult,
+    get_archive_providers,
     get_research_providers,
 )
 from .extractor import (
@@ -58,9 +60,64 @@ logger = logging.getLogger(__name__)
 MAX_DEPTH = int(os.environ.get("CRS_RESEARCH_MAX_DEPTH", "2"))
 MAX_NODES = int(os.environ.get("CRS_RESEARCH_MAX_NODES", "30"))
 PER_QUERY_LIMIT = int(os.environ.get("CRS_RESEARCH_PER_QUERY_LIMIT", "8"))
+# Bound on full-page enrichment fetches per run (subject/depth-0 only).
+MAX_PAGE_FETCHES = 6
 # One ledger path, resolved through ingestion.ledger (kept as a module
 # constant: tests patch this name to redirect appends + raw dumps).
 LEDGER_PATH = ledger_path()
+
+
+def _source_row(result: ProviderResult) -> Dict[str, Any]:
+    """Build a ``sources_visited`` row, carrying provenance when present.
+
+    ``source_kind`` / ``wayback_url`` are only added for results that
+    actually observed them (archive sweeps, enriched pages) so plain web
+    hits keep their lean shape.
+    """
+    row: Dict[str, Any] = {
+        "title": result.title,
+        "url": result.url,
+        "engine": result.source,
+    }
+    for key in ("source_kind", "author_handle", "published_at", "wayback_url"):
+        value = getattr(result, key, None)
+        if value:
+            row[key] = value
+    if getattr(result, "archived_at", None) is not None:
+        row["archived_at"] = result.archived_at
+    return row
+
+
+def _enrichment_candidates(
+    results: List[ProviderResult],
+) -> List[ProviderResult]:
+    """Order results worth a full-page fetch, best bets first.
+
+    Snippet-less Perplexity citations (search hits the answer provider never
+    returned text for) and lineage databases come first, then forum threads
+    and archives, then any thin snippet.
+    """
+    ranked: List[Tuple[int, ProviderResult]] = []
+    seen: Set[str] = set()
+    for r in results:
+        if not r.url or r.url in seen:
+            continue
+        seen.add(r.url)
+        kind = r.source_kind or page_fetcher.classify_source_kind(r.url)
+        snippet = (r.snippet or "").strip()
+        if r.source == "perplexity" and not snippet:
+            rank = 0
+        elif kind == "lineage_db":
+            rank = 1
+        elif kind in ("forum_thread", "forum_archive"):
+            rank = 2
+        elif len(snippet) < 500:
+            rank = 3
+        else:
+            continue
+        ranked.append((rank, r))
+    ranked.sort(key=lambda item: item[0])
+    return [r for _, r in ranked]
 
 
 @dataclass
@@ -244,12 +301,29 @@ class ResearchOrchestrator:
         max_nodes: int = MAX_NODES,
         per_query_limit: int = PER_QUERY_LIMIT,
         ledger_path: Optional[Path] = None,
+        enrich_pages: bool = True,
+        archive_providers: Optional[List[Any]] = None,
     ) -> None:
         self.providers = providers if providers is not None else get_research_providers()
+        # Archive discovery (Wayback CDX / Internet Archive) is depth-0 only.
+        # An explicit ``archive_providers`` wins. Otherwise, when the caller
+        # injected ``providers`` (unit tests / deterministic runs), do NOT
+        # silently reach for the network: default to none. Only the genuine
+        # production path (no providers injected) discovers them from env.
+        if archive_providers is not None:
+            self.archive_providers = list(archive_providers)
+        elif providers is not None:
+            self.archive_providers = []
+        else:
+            self.archive_providers = get_archive_providers()
         self.max_depth = max_depth
         self.max_nodes = max_nodes
         self.per_query_limit = per_query_limit
         self.ledger_path = ledger_path or LEDGER_PATH
+        # Full-page enrichment is depth-0 only and still gated by
+        # CRS_PAGE_FETCH_ENABLED; the test suite disables that flag and
+        # monkeypatches page_fetcher.fetch_and_extract.
+        self.enrich_pages = enrich_pages
         self._urls_seen: Set[str] = set()
         self._nodes_visited: Set[str] = set()
 
@@ -476,9 +550,7 @@ class ResearchOrchestrator:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
                         results.append(r)
-                        run.sources_visited.append(
-                            {"title": r.title, "url": r.url, "engine": r.source}
-                        )
+                        run.sources_visited.append(_source_row(r))
             except Exception as e:
                 logger.warning(
                     "Provider %s failed for %s: %s", provider.name, query, e
@@ -514,9 +586,69 @@ class ResearchOrchestrator:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
                         results.append(r)
-                        run.sources_visited.append(
-                            {"title": r.title, "url": r.url, "engine": r.source}
-                        )
+                        run.sources_visited.append(_source_row(r))
+
+            # Archive discovery — defunct forums (Wayback CDX) and the
+            # Internet Archive's texts/web collections. Depth-0 only; the
+            # providers are env-gated and disabled for offline tests.
+            for provider in self.archive_providers:
+                try:
+                    archive_results = provider.search(
+                        search_query, limit=self.per_query_limit
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "Archive provider %s failed for %s: %s",
+                        provider.name, query, e,
+                    )
+                    continue
+                for r in archive_results:
+                    if r.url and r.url not in self._urls_seen:
+                        self._urls_seen.add(r.url)
+                        results.append(r)
+                        run.sources_visited.append(_source_row(r))
+
+        # Full-page enrichment: snippet-less citations, lineage DBs, forum
+        # threads, and thin snippets get a real body before the cannabis
+        # gate, so the extractor sees the page instead of a teaser.
+        # Depth-0 only, bounded, and cleanly patchable via
+        # page_fetcher.fetch_and_extract.
+        if depth == 0 and self.enrich_pages and page_fetcher.page_fetch_enabled():
+            for r in _enrichment_candidates(results)[:MAX_PAGE_FETCHES]:
+                extracted = page_fetcher.fetch_and_extract(r.url)
+                if not extracted:
+                    continue
+                text = (extracted.get("text") or "").strip()
+                if not text:
+                    continue
+                if not (r.snippet or "").strip() or len(text) > len(r.snippet):
+                    r.snippet = text[:3000]
+                title = (extracted.get("title") or "").strip()
+                if title and (
+                    not r.title
+                    or r.title.lower().startswith(
+                        ("perplexity citation", "tavily answer")
+                    )
+                ):
+                    r.title = title
+                if not r.source_kind:
+                    r.source_kind = extracted.get("source_kind")
+                if not r.author_handle:
+                    r.author_handle = extracted.get("author_handle")
+                if not r.published_at:
+                    r.published_at = extracted.get("published_at")
+                for row in run.sources_visited:
+                    if row.get("url") != r.url:
+                        continue
+                    if title:
+                        row["title"] = r.title
+                    if r.source_kind:
+                        row["source_kind"] = r.source_kind
+                    if r.author_handle:
+                        row["author_handle"] = r.author_handle
+                    if r.published_at:
+                        row["published_at"] = r.published_at
+                    break
 
         # Drop off-topic hits (e.g. citrus pages for a parent named 'Grapefruit').
         # Subject query keeps a fallback hit; recursed parents filter strictly.
@@ -679,6 +811,7 @@ class ResearchOrchestrator:
                     "title": f"{r.title} (full article)",
                     "url": r.url,
                     "engine": "wikipedia-full",
+                    "source_kind": "wiki",
                 })
                 break  # one full fetch per query
 
@@ -706,11 +839,7 @@ class ResearchOrchestrator:
                         ):
                             self._urls_seen.add(r.url)
                             fallback_results.append(r)
-                            run.sources_visited.append({
-                                "title": r.title,
-                                "url": r.url,
-                                "engine": r.source,
-                            })
+                            run.sources_visited.append(_source_row(r))
                 except Exception:
                     pass
 

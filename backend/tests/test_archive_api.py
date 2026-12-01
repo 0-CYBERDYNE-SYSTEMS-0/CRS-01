@@ -234,6 +234,7 @@ def test_archive_sources_reads_db_newest_first(client, monkeypatch):
     assert body["sources"][0]["url"] == "https://fresh.test/now"
     assert set(body["sources"][0]) == {
         "url", "title", "engine", "fetched_at", "wayback_url", "archived_at",
+        "source_kind", "author_handle", "published_at",
     }
 
 

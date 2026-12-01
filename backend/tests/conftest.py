@@ -19,6 +19,12 @@ def scratch_stores(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "CRS_PROVIDER_CACHE_PATH", str(tmp_path / "provider_cache.db")
     )
+    # Phase B: keep the entire suite network-free by default. Archive
+    # discovery and full-page fetching are opt-in; Phase B tests enable
+    # them explicitly and monkeypatch the fetch/cache layers.
+    monkeypatch.setenv("CRS_PAGE_FETCH_ENABLED", "false")
+    monkeypatch.setenv("CRS_WAYBACK_CDX_ENABLED", "false")
+    monkeypatch.setenv("CRS_INTERNET_ARCHIVE_ENABLED", "false")
     from src.ingestion.research import orchestrator as research_orchestrator
 
     ledger = tmp_path / "ingest_ledger.jsonl"
