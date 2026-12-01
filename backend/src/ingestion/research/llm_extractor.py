@@ -1,16 +1,23 @@
 """LLM-backed lineage extraction.
 
-When an API key is configured (``PERPLEXITY_API_KEY`` preferred,
-``OPENAI_API_KEY`` as fallback), this module asks an LLM to read the
-gathered search results and return strict JSON lineage claims with
+When an API key is configured (``OPENAI_API_KEY`` preferred so any
+OpenAI-compatible endpoint works — OpenAI, OpenRouter, Ollama, … — with
+``PERPLEXITY_API_KEY`` as the fallback), this module asks an LLM to read
+the gathered search results and return strict JSON lineage claims with
 source-index anchoring so every claim stays attributable.
+
+Every claim additionally passes deterministic textual anchoring against
+the cited source's ``title + snippet`` before it is kept: a parent name
+that does not actually appear in the cited text, or evidence that is not
+grounded in it, is dropped. Provenance is non-negotiable.
 
 Without any key the extractor is skipped and callers fall back to
 the regex extractor. Nothing here is allowed to raise.
 
 Provider order:
-  1. Perplexity (sonar models) — if PERPLEXITY_API_KEY is set
-  2. OpenAI (GPT-4o-mini or CRS_LLM_MODEL) — if OPENAI_API_KEY is set
+  1. OpenAI-compatible (GPT-4o-mini or CRS_LLM_MODEL) — if OPENAI_API_KEY is set
+  2. Perplexity (sonar models) — if OPENAI_API_KEY is empty and
+     PERPLEXITY_API_KEY is set
 """
 from __future__ import annotations
 
@@ -70,7 +77,20 @@ def llm_configured() -> bool:
 
 
 def _provider_config() -> tuple[str, str, str]:
-    """Return (base_url, api_key, model) — prefers Perplexity if key is set."""
+    """Return (base_url, api_key, model).
+
+    Prefers an OpenAI-compatible endpoint when ``OPENAI_API_KEY`` is set
+    (works with OpenAI, OpenRouter, Ollama, … via ``CRS_LLM_BASE_URL`` and
+    ``CRS_LLM_MODEL``, and supports JSON mode). Falls back to Perplexity
+    ``sonar`` only when the OpenAI key is absent.
+    """
+    openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if openai_key:
+        return (
+            os.environ.get("CRS_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
+            openai_key,
+            os.environ.get("CRS_LLM_MODEL", "gpt-4o-mini"),
+        )
     pplx_key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
     if pplx_key:
         model = os.environ.get("CRS_LLM_MODEL", "sonar").strip()
@@ -80,7 +100,7 @@ def _provider_config() -> tuple[str, str, str]:
         return ("https://api.perplexity.ai", pplx_key, model)
     return (
         os.environ.get("CRS_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-        os.environ.get("OPENAI_API_KEY", "").strip(),
+        "",
         os.environ.get("CRS_LLM_MODEL", "gpt-4o-mini"),
     )
 
@@ -94,7 +114,9 @@ def _model() -> str:
 
 
 def _is_perplexity() -> bool:
-    return bool(os.environ.get("PERPLEXITY_API_KEY", "").strip())
+    return not os.environ.get("OPENAI_API_KEY", "").strip() and bool(
+        os.environ.get("PERPLEXITY_API_KEY", "").strip()
+    )
 
 
 def _build_user_prompt(query: str, results: List[Dict[str, Any]]) -> str:
@@ -118,6 +140,143 @@ def _build_user_prompt(query: str, results: List[Dict[str, Any]]) -> str:
         '"confidence": float}], "metadata": {"summary": str, '
         '"strain_type": str, "thc_range": str, "breeder": str}}'
     )
+
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_ALNUM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _normalize_text(text: str) -> str:
+    """Lowercase, map runs of punctuation/whitespace to single spaces."""
+    return _NON_ALNUM_RE.sub(" ", (text or "").lower()).strip()
+
+
+def _alnum_tokens(text: str) -> List[str]:
+    """Lowercased alphanumeric tokens: ``Chem '91`` → ``['chem', '91']``."""
+    return _ALNUM_TOKEN_RE.findall((text or "").lower())
+
+
+def _name_anchored(name: str, anchor: str) -> bool:
+    """Boundary-aware token-sequence matcher.
+
+    A name is anchored only when ALL of its alphanumeric tokens appear as a
+    contiguous sequence in the cited text, separated only by flexible
+    whitespace/hyphen/apostrophe/hash, and bounded on both sides so a name
+    can never match *inside* another word. Short or numeric distinguishing
+    tokens are kept (``og``, ``d``, ``5``, ``91``) — dropping them would
+    collapse ``Chemdawg`` and ``Chemdawg D`` into the same assertion.
+
+    Examples (source text → verdict):
+      ``AK-47``   in ``AK47`` / ``AK 47`` / ``AK-47``      → True
+      ``OG``      in ``OG Kush``                            → True
+      ``OG``      in ``blog``                               → False (boundary)
+      ``Chem '91`` in ``Chem '91``                          → True
+      ``Chemdawg D`` in ``Chemdawg`` alone                  → False (missing D)
+      ``Northern Lights #5`` in ``Northern Lights 5``       → True
+    """
+    tokens = _alnum_tokens(name)
+    if not tokens:
+        return False
+    pattern = (
+        r"(?<![a-z0-9])"
+        + r"[\s\-_'’#]*".join(re.escape(t) for t in tokens)
+        + r"(?![a-z0-9])"
+    )
+    return re.search(pattern, (anchor or "").lower()) is not None
+
+
+# Explicit parentage-negation cues. Evidence that says the child is NOT a
+# cross/hybrid/descendant of the parents is a reason to drop the row, not a
+# reason to trust it (the model may be reporting what a source *refutes*).
+_PARENTAGE_NEGATION_RE = re.compile(
+    r"\b(?:not\s+(?:a\s+)?(?:cross|hybrid|descendant|bred|derived|related|parent)"
+    r"|no\s+relation\s+to"
+    r"|unrelated\s+to"
+    r"|neither\b.+\bnor\b"
+    r"|(?:false|not\s+true|myth|rumor|debunked|disproven)\s+that"
+    r"|falsely\s+claimed)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _evidence_negated(evidence: str) -> bool:
+    """True when the evidence explicitly denies the claimed parentage."""
+    return bool(_PARENTAGE_NEGATION_RE.search(evidence or ""))
+
+
+# Sentence boundaries inside a cited title+snippet.
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?\n]+")
+# Generic negation words. Used to catch a source sentence that negates the
+# claim while the LLM's quote conveniently omitted the negation.
+_NEGATION_WORD_RE = re.compile(
+    r"\b(?:not|never|no|neither|nor|isn'?t|wasn'?t|aren'?t|false|falsely|myth)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_negation_word(text: str) -> bool:
+    return bool(_NEGATION_WORD_RE.search(text or ""))
+
+
+def _evidence_token_overlap(sentence: str, evidence: str) -> float:
+    """Fraction of evidence's alphanumeric tokens present in ``sentence``."""
+    ev = set(_alnum_tokens(evidence))
+    if not ev:
+        return 0.0
+    return len(ev & set(_alnum_tokens(sentence))) / len(ev)
+
+
+def _source_negates_claim(evidence: str, anchor: str, names: List[str]) -> bool:
+    """True when a cited source sentence that is *relevant* to the claim
+    (it names the child or a claimed parent, or shares >=50% of the quote's
+    tokens) explicitly negates parentage — even when the LLM's quote dropped
+    the negation word."""
+    for sentence in _SENTENCE_SPLIT_RE.split(anchor or ""):
+        sentence = sentence.strip()
+        if not sentence or not _PARENTAGE_NEGATION_RE.search(sentence):
+            continue
+        if any(_name_anchored(n, sentence) for n in names if n):
+            return True
+        if _evidence_token_overlap(sentence, evidence) >= 0.5:
+            return True
+    return False
+
+
+def _evidence_grounded(evidence: str, anchor: str) -> bool:
+    """True when the row's non-empty evidence quote is grounded in the cited
+    text: a normalized substring match, or >=70% of its alphanumeric tokens
+    (len>=3, or ALL tokens when it has none that long) present in the text.
+
+    Both exact-substring and token-overlap matches are refused when a
+    *matching* source sentence carries a negation word that the quote omits
+    (e.g. source: "It is false that Subject is a cross of Alpha and Beta" or
+    "Subject is not a cross of Alpha and Beta"; quote: "Subject is a cross
+    of Alpha and Beta").
+    """
+    norm = _normalize_text(evidence)
+    if not norm:
+        return False
+    anchor_norm = _normalize_text(anchor)
+    matched = norm in anchor_norm
+    if not matched:
+        tokens = _alnum_tokens(evidence)
+        significant = [t for t in tokens if len(t) >= 3] or tokens
+        if not significant:
+            return False
+        anchor_tokens = set(_alnum_tokens(anchor))
+        hits = sum(1 for t in significant if t in anchor_tokens)
+        if hits / len(significant) < 0.7:
+            return False
+    if not _has_negation_word(evidence):
+        for sentence in _SENTENCE_SPLIT_RE.split(anchor or ""):
+            if not _has_negation_word(sentence):
+                continue
+            if (
+                norm in _normalize_text(sentence)
+                or _evidence_token_overlap(sentence, evidence) >= 0.5
+            ):
+                return False
+    return True
 
 
 def _parse_response(raw: str, query: str, results: List[Dict[str, Any]]) -> LLMExtraction:
@@ -149,6 +308,46 @@ def _parse_response(raw: str, query: str, results: List[Dict[str, Any]]) -> LLME
         src = results[idx]
         if not src.get("url"):
             continue
+        # Step 0 deterministic textual anchoring: the cited source text is
+        # the only thing that can vouch for the claim. A child or parent name
+        # the source never mentions, or evidence not grounded in it, is a
+        # hallucination — drop the row (provenance is non-negotiable).
+        anchor_text = f"{src.get('title', '')} {src.get('snippet', '')}"
+        if not _name_anchored(child, anchor_text):
+            logger.info(
+                "LLM extractor: dropping unanchored child for %r (%s)",
+                query, child,
+            )
+            continue
+        if not all(_name_anchored(p, anchor_text) for p in parents):
+            logger.info(
+                "LLM extractor: dropping unanchored parent for %r (%s)",
+                query, ", ".join(parents),
+            )
+            continue
+        evidence_raw = str(row.get("evidence") or "").strip()
+        if not evidence_raw:
+            logger.info(
+                "LLM extractor: dropping row with no evidence for %r", query
+            )
+            continue
+        if _evidence_negated(evidence_raw):
+            logger.info(
+                "LLM extractor: dropping negated parentage evidence for %r",
+                query,
+            )
+            continue
+        if _source_negates_claim(evidence_raw, anchor_text, [child, *parents]):
+            logger.info(
+                "LLM extractor: dropping claim the cited source negates for %r",
+                query,
+            )
+            continue
+        if not _evidence_grounded(evidence_raw, anchor_text):
+            logger.info(
+                "LLM extractor: dropping ungrounded evidence for %r", query
+            )
+            continue
         try:
             conf = float(row.get("confidence", 0.6))
         except (TypeError, ValueError):
@@ -171,7 +370,7 @@ def _parse_response(raw: str, query: str, results: List[Dict[str, Any]]) -> LLME
             "source_url": src["url"],
             "source_title": str(src.get("title", ""))[:200],
             "source_engine": str(src.get("source", src.get("engine", "llm"))),
-            "snippet_excerpt": str(row.get("evidence", ""))[:240],
+            "snippet_excerpt": evidence_raw[:240],
             "confidence": max(0.05, min(0.98, conf)),
             "parent_roles": parent_roles,
         })

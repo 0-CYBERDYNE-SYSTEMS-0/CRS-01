@@ -30,14 +30,15 @@ def _write_raw(raw_dir, rows):
         )
 
 
-def _run(query="AK-47", run_id="run-1", raw_dir=None, strain_meta=None):
+def _run(query="AK-47", run_id="run-1", raw_dir=None, strain_meta=None,
+         sources_visited=None):
     run = {
         "query": query,
         "run_id": run_id,
         "started_at": 1724000000,
         "completed_at": 1724000500,
         "providers_used": ["test"],
-        "sources_visited": [
+        "sources_visited": sources_visited if sources_visited is not None else [
             {"title": "AK-47 - Wikipedia", "url": WIKI_URL, "engine": "wikipedia"},
         ],
         "lineage_claims": [
@@ -187,6 +188,13 @@ def test_song_page_loses_to_the_cultivar_article(tmp_path):
     kb.merge_research_run(_run(
         query="Purple Haze", run_id="run-song", raw_dir=raw_dir,
         strain_meta={},
+        # sources_visited must actually mention the subject for it to be
+        # materialized (kb subject-fallback gate).
+        sources_visited=[{
+            "title": "Purple Haze (cannabis)",
+            "url": "https://en.wikipedia.org/wiki/Purple_Haze_(cannabis)",
+            "engine": "wikipedia",
+        }],
     ))
     data = kb.get_strain("Purple Haze")["data"]
     assert data["summary"]
@@ -213,6 +221,11 @@ def test_song_page_alone_leaves_summary_null(tmp_path):
     ])
     kb.merge_research_run(_run(
         query="Purple Haze", run_id="run-song-only", raw_dir=raw_dir,
+        sources_visited=[{
+            "title": "Purple Haze (Groove Armada song)",
+            "url": "https://en.wikipedia.org/wiki/Purple_Haze_(Groove_Armada_song)",
+            "engine": "wikipedia",
+        }],
     ))
     data = kb.get_strain("Purple Haze")["data"]
     assert data["summary"] is None
@@ -239,6 +252,11 @@ def test_page_about_a_different_cross_is_not_the_summary(tmp_path):
     ])
     kb.merge_research_run(_run(
         query="Northern Lights", run_id="run-other", raw_dir=raw_dir,
+        sources_visited=[{
+            "title": "Northern Lights #5 - SeedFinder",
+            "url": "https://seedfinder.eu/strain-info/northern-lights-5",
+            "engine": "searxng",
+        }],
     ))
     data = kb.get_strain("Northern Lights")["data"]
     assert data["summary"] is None

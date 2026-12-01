@@ -162,12 +162,16 @@ def _roles_for_parents(parents: List[str], text: str) -> Dict[str, str]:
 
 
 def _clean_name(name: str) -> str:
-    """Strip leading articles, trailing qualifiers, hash suffix noise."""
+    """Strip leading articles and trailing qualifiers.
+
+    Cut/pheno numbers (``#4``, ``#5``, ``#1``) are preserved: they name
+    distinct historical lines (Gorilla Glue #4, Northern Lights #5).
+    """
     n = name.strip()
     n = re.sub(r"^(?:a|an|the)\s+", "", n, flags=re.I)
     n = re.sub(r"^\s*is\s+", "", n, flags=re.I)
-    # Drop hash-suffix that got merged: "Gorilla Glue" from "Gorilla Glue #4"
-    n = re.sub(r"\s*#\d+\b.*$", "", n)
+    # Keep cut/pheno numbers: "Gorilla Glue #4", "Northern Lights #5",
+    # "Skunk #1", "Afghani #1" are distinct historical lines, not noise.
     # Drop trailing "strain"/"cultivar"
     n = re.sub(r"\s+(strain|cultivar|variety|landraces?)$", "", n, flags=re.I)
     return n.strip()

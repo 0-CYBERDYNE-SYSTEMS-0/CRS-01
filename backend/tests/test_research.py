@@ -109,9 +109,14 @@ class TestExtractionPatterns:
         assert _clean_name("the White Widow") == "White Widow"
         assert _clean_name("is OG Kush") == "OG Kush"
 
-    def test_clean_name_strips_hash_suffix(self):
+    def test_clean_name_preserves_pheno_numbers(self):
         from src.ingestion.research.extractor import _clean_name
-        assert _clean_name("Gorilla Glue #4") == "Gorilla Glue"
+        assert _clean_name("Gorilla Glue #4") == "Gorilla Glue #4"
+        assert _clean_name("Northern Lights #5") == "Northern Lights #5"
+        assert _clean_name("Skunk #1") == "Skunk #1"
+        # Trailing qualifiers still come off.
+        assert _clean_name("Gorilla Glue #4 strain") == "Gorilla Glue #4"
+        assert _clean_name("Northern Lights #5 cultivar") == "Northern Lights #5"
 
     def test_consensus_groups_same_tuples(self):
         c = [
