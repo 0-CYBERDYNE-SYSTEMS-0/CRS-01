@@ -319,25 +319,30 @@ function WorkspaceInner() {
   }, [selectedId]);
 
   // ── Core research loop (called automatically + manually) ─────────
-  const performResearch = useCallback(async (strain: string) => {
-    if (!strain || researchingRef.current) return;
+  const performResearch = useCallback(
+    async (strain: string, maxDepth: number = 1, maxNodes: number = 12) => {
+      if (!strain || researchingRef.current) return;
 
-    researchingRef.current = true;
-    const seq = ++researchSeqRef.current;
-    const target = strain;
-    // A response may only be applied while it is still the newest run for
-    // the strain the tester is still looking at.
-    const isStale = () =>
-      seq !== researchSeqRef.current || activeStrainRef.current !== target;
+      researchingRef.current = true;
+      const seq = ++researchSeqRef.current;
+      const target = strain;
+      // A response may only be applied while it is still the newest run for
+      // the strain the tester is still looking at.
+      const isStale = () =>
+        seq !== researchSeqRef.current || activeStrainRef.current !== target;
 
-    setResearching(true);
-    setResearchError(null);
-    setResearchClaims(null);
-    setResearchProvider(null);
-    setResearchStages(null);
+      setResearching(true);
+      setResearchError(null);
+      setResearchClaims(null);
+      setResearchProvider(null);
+      setResearchStages(null);
 
-    try {
-      const res: ResearchSubmitResponse = await submitResearch(strain, 2, 30);
+      try {
+        const res: ResearchSubmitResponse = await submitResearch(
+          strain,
+          maxDepth,
+          maxNodes
+        );
       if (isStale()) return;
       const run = res.run;
 

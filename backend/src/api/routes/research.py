@@ -40,8 +40,13 @@ class ResearchSubmitResponse(BaseModel):
 
 
 @router.post("/submit", response_model=ResearchSubmitResponse)
-async def research_submit(request: ResearchSubmitRequest):
-    """Run a deep research sweep and persist to the knowledge base."""
+def research_submit(request: ResearchSubmitRequest):
+    """Run a deep research sweep and persist to the knowledge base.
+
+    Defined synchronously so FastAPI runs it in its worker threadpool rather
+    than blocking uvicorn's async event loop (keeps /health and graph reads
+    responsive while a deep search is in flight).
+    """
     query = request.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="query is required")
