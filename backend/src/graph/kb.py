@@ -55,6 +55,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from .agreement import (
     any_parent_sets_conflict,
     independent_domains,
+    is_synthesized_url,
     parent_sets_conflict,
 )
 
@@ -659,13 +660,27 @@ def recompute(conn: sqlite3.Connection) -> None:
       multi_source edge, else ANECDOTAL.
     """
     amap = _alias_map(conn)
-    rows = conn.execute(
-        "SELECT child_slug, parent_slug, source_url, confidence, role "
-        "FROM lineage_sources WHERE NOT quarantined"
-    ).fetchall()
 
     def _c(slug: str) -> str:
         return _canon_slug(amap, slug)
+
+    # Only observations whose canonical CHILD is a real strain may shape the
+    # derived graph. A synthesized-only observation leaves its append-only
+    # lineage_sources row behind without any strains row (see
+    # merge_research_run); deriving an edge from it would surface an orphan
+    # lineage_edges row and phantom conflicts in neighborhood/conflicts.
+    existing_strains = {
+        _c(r["slug"])
+        for r in conn.execute("SELECT slug FROM strains").fetchall()
+    }
+    rows = [
+        r
+        for r in conn.execute(
+            "SELECT child_slug, parent_slug, source_url, confidence, role "
+            "FROM lineage_sources WHERE NOT quarantined"
+        ).fetchall()
+        if _c(r["child_slug"]) in existing_strains
+    ]
 
     # parent-sets per child → disagreement detection
     child_parents: Dict[str, Set[str]] = {}
@@ -756,9 +771,13 @@ def recompute(conn: sqlite3.Connection) -> None:
     # but NO surviving (non-quarantined) edges must also re-derive —
     # otherwise quarantining a child's last observation leaves a stale
     # CONTRADICTED/COMMUNITY_CONSENSUS verdict on it forever.
-    history = conn.execute(
-        "SELECT DISTINCT child_slug FROM lineage_sources"
-    ).fetchall()
+    history = [
+        r
+        for r in conn.execute(
+            "SELECT DISTINCT child_slug FROM lineage_sources"
+        ).fetchall()
+        if _c(r["child_slug"]) in existing_strains
+    ]
     tier_slugs = set(child_parents) | {_c(r["child_slug"]) for r in history}
     for slug in tier_slugs:
         edges = conn.execute(
@@ -1225,10 +1244,17 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
             parents += c.get("extra_parents") or []
             parents = [p for p in parents if p]
             roles = c.get("parent_roles") or {}
-            _touch(child)
+            # Provider-synthesized answers (tavily://, perplexity://) are
+            # LLM synthesis, not observations of the web. Their rows are
+            # still recorded below (append-only audit trace), but they must
+            # never mint a strain node: synthesized-only evidence leaves no
+            # ``strains`` row behind.
+            synthesized = is_synthesized_url(c.get("source_url", ""))
+            if not synthesized:
+                _touch(child)
             for p in parents:
                 known = _known(p)
-                if known:
+                if known and not synthesized:
                     # Known parents (slug or alias) refresh like before.
                     # Unknown parents are NOT materialized — their
                     # observations land in the gate until the name proves
@@ -1270,16 +1296,59 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                     )
                     counts["claims"] += 1
 
-        # Metadata-only strains (e.g. the subject when no parents were found)
-        for name in [run.get("query") or ""]:
-            if name:
-                _touch(name)
+        # Metadata-only strains (e.g. the subject when no parents were found).
+        # The subject is minted only when there is qualifying NON-synthesized
+        # evidence for the SUBJECT itself: a real URL for some *other* strain
+        # in the run must not vouch for a subject whose own evidence is purely
+        # synthesized (an LLM answer is not proof a strain exists on the web).
+        subject_slug = normalize_slug(run.get("query") or "")
+
+        def _canon_child_of(c: Dict[str, Any]) -> str:
+            child_slug = normalize_slug(c.get("child") or run.get("query") or "")
+            if not child_slug:
+                return ""
+            return lookup_canonical_slug(conn, child_slug) or child_slug
+
+        subject_canon = (
+            (lookup_canonical_slug(conn, subject_slug) or subject_slug)
+            if subject_slug else ""
+        )
+        subject_claims = [
+            c for c in claims
+            if subject_canon and _canon_child_of(c) == subject_canon
+        ]
+        if subject_claims:
+            materialize_subject = any(
+                not is_synthesized_url(c.get("source_url", ""))
+                for c in subject_claims
+            )
+        else:
+            # No claim targets the subject: vouch for it only through the
+            # run's visited sources. Empty (bare unit-test fixtures) allows
+            # it; otherwise a non-synthesized source must actually MENTION
+            # the subject — an unrelated real URL is not evidence for it.
+            visited = [
+                s for s in (run.get("sources_visited") or [])
+                if (s.get("url") or "").strip()
+            ]
+            if not visited:
+                materialize_subject = True
+            else:
+                materialize_subject = any(
+                    (not is_synthesized_url((s.get("url") or "").strip()))
+                    and _mentions_strain(
+                        f"{s.get('title', '')} {s.get('url', '')}",
+                        run.get("query") or "",
+                    )
+                    for s in visited
+                )
+        if materialize_subject and run.get("query"):
+            _touch(run["query"])
 
         # Evidence-grounded summary fallback: when the subject strain has no
         # description at all, mine this run's raw evidence for one. Verbatim
         # only, attributed, and only ever fills a NULL/empty — an existing
         # summary (LLM-provided or previously mined) is never overwritten.
-        subject_slug = normalize_slug(run.get("query") or "")
         if subject_slug:
             subject_row = conn.execute(
                 "SELECT summary FROM strains WHERE slug=?", (subject_slug,)
@@ -1773,7 +1842,11 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
         child_row = conn.execute(
             "SELECT name FROM strains WHERE slug=?", (norm,)
         ).fetchone()
-        child_name = child_row["name"] if child_row else norm
+        if child_row is None:
+            # A child with no strains row (e.g. a synthesized-only subject)
+            # is not a real node: it can have no conflicts to report.
+            return []
+        child_name = child_row["name"]
         child_spellings = {norm} | {s for s, c in amap.items() if c == norm}
         placeholders = ",".join("?" * len(child_spellings))
         rows = conn.execute(

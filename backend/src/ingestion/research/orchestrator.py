@@ -33,6 +33,7 @@ from ..ledger import ledger_path
 from ...graph.agreement import any_parent_sets_conflict, independent_domains
 from ...graph.kb import canonical_display_name, normalize_slug
 from .providers import (
+    PRIMARY_HISTORY_DOMAINS,
     ProviderResult,
     get_research_providers,
 )
@@ -152,30 +153,69 @@ def claim_tier(
     return "ANECDOTAL"
 
 
-def _tuple_domain_counts(claims: List[Any]) -> Dict[Tuple[str, str, str], int]:
-    """Independent registrable domains per (child, parent_a, parent_b).
+def _claim_dedupe_key(
+    child: str, parents: List[str], source_url: str
+) -> Tuple[str, frozenset, str]:
+    """Identity of one assertion for within-run dedupe.
 
-    Deliberately child-scoped: the run-level ``consensus`` map is keyed by
-    parents alone (it is an API payload), so two different children sharing
-    a parent pair would pool counts there and mint an unearned
+    Keyed on the CHILD, the parent-SET (order-insensitive), and the source
+    URL. Deduping on parents alone across every source and child silently
+    dropped corroborating independent domains (and let a synthesized
+    ``tavily://answer`` at index 0 swallow the real websites behind it).
+    Two different URLs asserting the same (child, parents) both survive;
+    the same URL asserting ``A × B`` and ``B × A`` for one child dedupes.
+    """
+    return (
+        (child or "").strip().lower(),
+        frozenset(p.strip().lower() for p in parents if p and p.strip()),
+        (source_url or "").strip().lower(),
+    )
+
+
+def _claim_tuple_key(c: Any) -> Tuple[str, frozenset]:
+    """Order-independent identity of one claim's parent-set assertion.
+
+    Keyed on the CHILD plus the FULL parent set (``parent_a``, ``parent_b``,
+    and every ``extra_parents`` entry) as an order-insensitive frozenset,
+    empty parents dropped. Two sources asserting ``A × B`` and ``B × A`` for
+    one child describe the SAME tuple and must pool domains; ``A × B × C``
+    and ``A × B × D`` are different assertions and must not. Handles both
+    ``LineageClaim`` objects and plain claim dicts.
+    """
+
+    def _get(field: str) -> str:
+        return str(c.get(field, "") if isinstance(c, dict) else getattr(c, field, ""))
+
+    extra = (
+        c.get("extra_parents")
+        if isinstance(c, dict)
+        else getattr(c, "extra_parents", [])
+    ) or []
+    raw_parents = [_get("parent_a"), _get("parent_b"), *list(extra)]
+    parents = frozenset(p.strip().lower() for p in raw_parents if p.strip())
+    return _get("child").strip().lower(), parents
+
+
+def _tuple_domain_counts(claims: List[Any]) -> Dict[Tuple[str, frozenset], int]:
+    """Independent registrable domains per (child, parent-SET).
+
+    Deliberately child-scoped AND order-insensitive over the FULL parent
+    set (including ``extra_parents``): the run-level ``consensus`` map is
+    keyed by parents alone (it is an API payload), so two different children
+    sharing a parent pair would pool counts there and mint an unearned
     COMMUNITY_CONSENSUS on a single-source claim. Accepts both LineageClaim
     objects and plain claim dicts.
     """
-    counts: Dict[Tuple[str, str, str], set] = {}
-
-    def _get(c: Any, field: str) -> str:
-        return str(c.get(field, "") if isinstance(c, dict) else getattr(c, field, ""))
-
+    counts: Dict[Tuple[str, frozenset], set] = {}
     for c in claims or []:
-        key = (
-            _get(c, "child").strip().lower(),
-            _get(c, "parent_a").strip().lower(),
-            _get(c, "parent_b").strip().lower(),
-        )
-        url = _get(c, "source_url").strip()
+        url = (
+            str(c.get("source_url", ""))
+            if isinstance(c, dict)
+            else str(getattr(c, "source_url", ""))
+        ).strip()
         if not url:
             continue
-        counts.setdefault(key, set()).add(url)
+        counts.setdefault(_claim_tuple_key(c), set()).add(url)
     return {k: len(independent_domains(v)) for k, v in counts.items()}
 
 
@@ -187,17 +227,12 @@ def annotate_claim_tiers(run_payload: Dict[str, Any]) -> None:
     disagreements = run_payload.get("disagreements") or []
     counts = _tuple_domain_counts(claims)
     for c in claims:
-        key = (
-            str(c.get("child", "")).strip().lower(),
-            str(c.get("parent_a", "")).strip().lower(),
-            str(c.get("parent_b", "")).strip().lower(),
-        )
         c["tier"] = claim_tier(
             c.get("child", ""),
             c.get("parent_a", ""),
             c.get("parent_b", ""),
             disagreements,
-            counts.get(key, 0),
+            counts.get(_claim_tuple_key(c), 0),
         )
 
 
@@ -312,14 +347,9 @@ class ResearchOrchestrator:
             # child-scoped independent domains — see _tuple_domain_counts.
             claim_counts = _tuple_domain_counts(run.lineage_claims)
             for c in run.lineage_claims:
-                key = (
-                    (c.child or "").strip().lower(),
-                    (c.parent_a or "").strip().lower(),
-                    (c.parent_b or "").strip().lower(),
-                )
                 c.tier = claim_tier(
                     c.child, c.parent_a, c.parent_b,
-                    run.disagreements, claim_counts.get(key, 0),
+                    run.disagreements, claim_counts.get(_claim_tuple_key(c), 0),
                 )
 
             # Compute stages — honest mapping of what just happened.
@@ -395,7 +425,7 @@ class ResearchOrchestrator:
         run: "ResearchRun",
         query: str,
         claims: List[LineageClaim],
-        seen_tuples: Set[Tuple[str, str]],
+        seen_tuples: Set[Tuple[str, frozenset, str]],
     ) -> None:
         for c in claims:
             c.child = canonical_strain_name(c.child)
@@ -413,9 +443,10 @@ class ResearchOrchestrator:
             parents = [c.parent_a, c.parent_b, *c.extra_parents]
             if any(is_junk_parent_name(p) for p in parents):
                 continue
-            if (c.parent_a.lower(), c.parent_b.lower()) in seen_tuples:
+            key = _claim_dedupe_key(c.child, parents, c.source_url)
+            if key in seen_tuples:
                 continue
-            seen_tuples.add((c.parent_a.lower(), c.parent_b.lower()))
+            seen_tuples.add(key)
             run.lineage_claims.append(c)
 
     # ------------------------------------------------------------------
@@ -431,9 +462,16 @@ class ResearchOrchestrator:
         # Known aliases search under the canonical display name so wiki
         # and billed providers share one cache blob with the real strain.
         search_query = canonical_display_name(query)
+        # Web search providers get a cannabis-scoped query so their limited
+        # slots aren't spent on homonyms ("Grapefruit" the fruit, "AK-47"
+        # the rifle). Wikipedia's own search is precise enough — bare query.
+        scoped_query = f"{search_query} cannabis strain lineage genetics"
         for provider in self.providers:
             try:
-                rs = provider.search(search_query, limit=self.per_query_limit)
+                provider_query = (
+                    search_query if provider.name == "wikipedia" else scoped_query
+                )
+                rs = provider.search(provider_query, limit=self.per_query_limit)
                 for r in rs:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
@@ -445,6 +483,40 @@ class ResearchOrchestrator:
                 logger.warning(
                     "Provider %s failed for %s: %s", provider.name, query, e
                 )
+
+        # Targeted primary-history sweeps: at the subject query, ask every
+        # capable provider for curated breeding-forum / lineage-DB / archive
+        # hits, not just whatever the open web ranked first.
+        if depth == 0:
+            for provider in self.providers:
+                extra: List[ProviderResult] = []
+                try:
+                    if hasattr(provider, "search_forums"):
+                        extra.extend(
+                            provider.search_forums(
+                                search_query, limit=self.per_query_limit
+                            )
+                        )
+                    if hasattr(provider, "search_domains"):
+                        extra.extend(
+                            provider.search_domains(
+                                f"{search_query} lineage genetics parents cross",
+                                PRIMARY_HISTORY_DOMAINS,
+                                limit=self.per_query_limit,
+                            )
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Primary-history sweep failed for %s: %s",
+                        provider.name, e,
+                    )
+                for r in extra:
+                    if r.url and r.url not in self._urls_seen:
+                        self._urls_seen.add(r.url)
+                        results.append(r)
+                        run.sources_visited.append(
+                            {"title": r.title, "url": r.url, "engine": r.source}
+                        )
 
         # Drop off-topic hits (e.g. citrus pages for a parent named 'Grapefruit').
         # Subject query keeps a fallback hit; recursed parents filter strictly.
@@ -483,11 +555,13 @@ class ResearchOrchestrator:
         # ── Hybrid extraction: LLM first, regex complement ─────────────
         result_dicts = [r.to_dict() for r in results]
         llm_done = False
-        seen_tuples: Set[Tuple[str, str]] = set()
+        seen_tuples: Set[Tuple[str, frozenset, str]] = set()
         for c in run.lineage_claims:
-            seen_tuples.add((c.parent_a.lower(), c.parent_b.lower()))
-            for ep in c.extra_parents:
-                seen_tuples.add((ep.lower(), ""))
+            seen_tuples.add(
+                _claim_dedupe_key(
+                    c.child, [c.parent_a, c.parent_b, *c.extra_parents], c.source_url
+                )
+            )
 
         if llm_configured():
             llm_out = extract_with_llm(query, result_dicts)
@@ -613,9 +687,17 @@ class ResearchOrchestrator:
         parents_found.update(c.parent_b.lower() for c in run.lineage_claims)
         if not parents_found and depth == 0:
             targeted = f"{search_query} parents lineage genetics cross"
+            fallback_results: List[ProviderResult] = []
             for provider in self.providers:
                 try:
-                    rs = provider.search(targeted, limit=self.per_query_limit)
+                    provider_query = (
+                        targeted
+                        if provider.name == "wikipedia"
+                        else f"{targeted} cannabis strain"
+                    )
+                    rs = provider.search(
+                        provider_query, limit=self.per_query_limit
+                    )
                     for r in rs:
                         if (
                             r.url
@@ -623,15 +705,66 @@ class ResearchOrchestrator:
                             and _looks_strongly_cannabis(r.title or "", r.snippet or "")
                         ):
                             self._urls_seen.add(r.url)
+                            fallback_results.append(r)
                             run.sources_visited.append({
                                 "title": r.title,
                                 "url": r.url,
                                 "engine": r.source,
                             })
-                            claims = extract_lineage(query, r.to_dict())
-                            self._ingest_claims(run, query, claims, seen_tuples)
                 except Exception:
                     pass
+
+            # Raw evidence for the fallback pass is persisted too (same
+            # chain-of-custody as the first pass) before extraction.
+            if run.raw_dir:
+                for r in fallback_results:
+                    path = Path(run.raw_dir) / f"{uuid.uuid4().hex[:12]}.json"
+                    try:
+                        path.write_text(
+                            json.dumps(r.to_dict(), ensure_ascii=False, indent=2)
+                        )
+                    except OSError:
+                        pass
+
+            # LLM first (it reads the whole fallback set), regex complement
+            # for any URL the LLM did not mine.
+            fallback_llm_urls: Set[str] = set()
+            if fallback_results and llm_configured():
+                fb_out = extract_with_llm(
+                    query, [r.to_dict() for r in fallback_results]
+                )
+                if fb_out is not None:
+                    self._accrue_llm_usage(run, fb_out)
+                if fb_out and fb_out.used:
+                    fb_claims: List[LineageClaim] = []
+                    for row in fb_out.lineage:
+                        parents = [
+                            canonical_strain_name(p) for p in row["parents"]
+                        ]
+                        fb_claims.append(
+                            LineageClaim(
+                                child=canonical_strain_name(row["child"]),
+                                parent_a=parents[0] if len(parents) > 0 else "",
+                                parent_b=parents[1] if len(parents) > 1 else "",
+                                extra_parents=list(parents[2:]),
+                                source_url=row["source_url"],
+                                source_title=row["source_title"],
+                                source_engine=row["source_engine"],
+                                snippet_excerpt=row["snippet_excerpt"],
+                                confidence=row["confidence"],
+                                parent_roles=row.get("parent_roles") or {},
+                            )
+                        )
+                    self._ingest_claims(run, query, fb_claims, seen_tuples)
+                    fallback_llm_urls = {
+                        r["source_url"] for r in fb_out.lineage
+                    }
+
+            for r in fallback_results:
+                if r.url and r.url in fallback_llm_urls:
+                    continue
+                claims = extract_lineage(query, r.to_dict())
+                self._ingest_claims(run, query, claims, seen_tuples)
 
         # Recurse into discovered parents.
         new_parents: Set[str] = set()

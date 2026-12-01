@@ -1,4 +1,4 @@
-"""Provider abstractions for Tavily, Perplexity, DuckDuckGo, and Wikipedia.
+"""Provider abstractions for Tavily, SearXNG, Perplexity, DuckDuckGo, and Wikipedia.
 
 All providers implement ``ProviderResult`` shape:
     {"title": str, "url": str, "snippet": str, "source": str,
@@ -10,11 +10,12 @@ strain, and the graph does not render one.
 
 Activation:
   - TAVILY_API_KEY present       → TavilyProvider (live, billed, free trial)
+  - SEARXNG_URL present          → SearXNGProvider (self-hosted metasearch)
   - PERPLEXITY_API_KEY present   → PerplexityProvider (live, billed, free trial)
   - DuckDuckGo                   → (always on, free HTML search, no key)
   - Wikipedia                    → (always on, free, summary + full-article)
 
-All providers have a 10–30s timeout and gracefully degrade to an empty list
+All providers have a 10–45s timeout and gracefully degrade to an empty list
 on network errors so one provider's failure doesn't sink the whole research
 run.
 """
@@ -23,10 +24,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 import logging
 import re
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import time
@@ -34,6 +35,38 @@ import time
 from .provider_cache import cached_payload
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Curated cannabis primary-history domains.
+#
+# Breeding forums and archives — not seed shops — are where lineage is
+# discussed and corroborated. Targeted ``site:`` sweeps over these keep
+# search slots (and billed tokens) off generic non-cannabis noise.
+# ---------------------------------------------------------------------------
+CANNABIS_FORUM_DOMAINS: tuple = (
+    "icmag.com", "overgrow.com", "thcfarmer.com", "rollitup.org",
+    "uk420.com", "mrnice.nl", "breedbay.co.uk", "beanbasement.nl",
+    "phenohunter.org", "420magazine.com", "opengrow.com",
+)
+CANNABIS_LINEAGE_DB_DOMAINS: tuple = ("seedfinder.eu",)
+CANNABIS_ARCHIVE_DOMAINS: tuple = ("web.archive.org", "archive.org")
+PRIMARY_HISTORY_DOMAINS: tuple = (
+    CANNABIS_FORUM_DOMAINS
+    + CANNABIS_LINEAGE_DB_DOMAINS
+    + CANNABIS_ARCHIVE_DOMAINS
+)
+
+# Two site-sweep batches (SearXNG query length limits make one big OR fragile).
+_SEARXNG_FORUM_BATCHES: tuple = (
+    ("icmag.com", "overgrow.com", "thcfarmer.com", "mrnice.nl", "seedfinder.eu"),
+    (
+        "rollitup.org", "uk420.com", "breedbay.co.uk", "beanbasement.nl",
+        "phenohunter.org", "420magazine.com", "archive.org",
+    ),
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 @dataclass
@@ -62,10 +95,47 @@ class ResearchProvider(Protocol):
     def search(self, query: str, limit: int = 10) -> List[ProviderResult]: ...
 
 
+def _results_from_payload(
+    payload: Any, default_source: str = ""
+) -> List[ProviderResult]:
+    """Rebuild ``ProviderResult`` rows from a cached JSON payload."""
+    if not payload:
+        return []
+    out: List[ProviderResult] = []
+    for d in payload:
+        if not isinstance(d, dict):
+            continue
+        out.append(
+            ProviderResult(
+                title=d.get("title") or "",
+                url=d.get("url") or "",
+                snippet=d.get("snippet") or "",
+                source=d.get("source") or default_source,
+                score=d.get("score"),
+                image_url=d.get("image_url"),
+            )
+        )
+    return out
+
+
+def _clean_excerpt(text: str, max_chars: int = 3000) -> str:
+    """Strip tags and collapse whitespace for a raw-content excerpt."""
+    cleaned = _HTML_TAG_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_chars]
+
+
 def cached_search(
     search_fn: Callable[..., List[ProviderResult]],
 ) -> Callable[..., List[ProviderResult]]:
-    """Skip HTTP on a TTL hit. Empty live results are not stored."""
+    """Skip HTTP on a TTL hit. Empty live results are not stored.
+
+    Backwards-compatible cache-key extension point: a provider may define an
+    optional ``cache_key_extra() -> str`` method whose return value is folded
+    into the key. That lets a provider distinguish configs that change the
+    actual request (e.g. a SearXNG base URL or engine list) without every
+    other provider growing the hook.
+    """
 
     @wraps(search_fn)
     def wrapped(self: Any, query: str, limit: int = 10) -> List[ProviderResult]:
@@ -73,30 +143,24 @@ def cached_search(
             rows = search_fn(self, query, limit=limit)
             return [r.to_dict() for r in rows]
 
+        extra_parts = [str(limit)]
+        hook = getattr(self, "cache_key_extra", None)
+        if callable(hook):
+            try:
+                hook_value = hook() or ""
+            except Exception:
+                hook_value = ""
+            if hook_value:
+                extra_parts.append(str(hook_value))
+
         payload = cached_payload(
             provider=getattr(self, "name", "unknown"),
             kind="search",
             query=query,
-            extra=str(limit),
+            extra="|".join(extra_parts),
             fetch=fetch,
         )
-        if not payload:
-            return []
-        out: List[ProviderResult] = []
-        for d in payload:
-            if not isinstance(d, dict):
-                continue
-            out.append(
-                ProviderResult(
-                    title=d.get("title") or "",
-                    url=d.get("url") or "",
-                    snippet=d.get("snippet") or "",
-                    source=d.get("source") or getattr(self, "name", ""),
-                    score=d.get("score"),
-                    image_url=d.get("image_url"),
-                )
-            )
-        return out
+        return _results_from_payload(payload, getattr(self, "name", ""))
 
     return wrapped
 
@@ -159,6 +223,212 @@ class TavilyProvider:
                 ),
             )
         return results
+
+    def search_domains(
+        self,
+        query: str,
+        domains: Sequence[str],
+        limit: int = 8,
+        include_raw_content: bool = True,
+    ) -> List[ProviderResult]:
+        """Targeted search restricted to ``domains`` (``include_domains``).
+
+        Cached under ``kind='search_domains'``. When a result carries
+        ``raw_content`` richer than its ``content``, a cleaned excerpt (up
+        to 3000 chars) becomes the snippet so the extractor sees the page
+        body, not the one-line teaser.
+        """
+        domain_list = [d for d in domains if d]
+
+        def fetch() -> List[Dict[str, Any]]:
+            try:
+                with httpx.Client(timeout=self.timeout) as client:
+                    resp = client.post(
+                        "https://api.tavily.com/search",
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json={
+                            "query": query,
+                            "max_results": min(limit, 20),
+                            "include_domains": domain_list,
+                            "include_raw_content": include_raw_content,
+                            "include_answer": False,
+                            "search_depth": "advanced",
+                        },
+                    )
+                    if resp.status_code != 200:
+                        logger.warning("Tavily returned HTTP %s", resp.status_code)
+                        return []
+                    data = resp.json()
+            except Exception as e:
+                logger.warning("Tavily network error: %s", e)
+                return []
+
+            out: List[ProviderResult] = []
+            for r in data.get("results", []) or []:
+                content = r.get("content", "") or ""
+                raw = r.get("raw_content") or ""
+                snippet = _clean_excerpt(raw) if (raw and len(raw) > len(content)) else content
+                out.append(
+                    ProviderResult(
+                        title=r.get("title", ""),
+                        url=r.get("url", ""),
+                        snippet=snippet,
+                        source=self.name,
+                        score=r.get("score"),
+                    )
+                )
+            return [r.to_dict() for r in out]
+
+        payload = cached_payload(
+            provider=self.name,
+            kind="search_domains",
+            query=query,
+            extra=(
+                f"{limit}|{bool(include_raw_content)}|"
+                f"{','.join(sorted(domain_list))}"
+            ),
+            fetch=fetch,
+        )
+        return _results_from_payload(payload, self.name)
+
+
+# ---------------------------------------------------------------------------
+# SearXNG — self-hosted metasearch (JSON API, no key required)
+# ---------------------------------------------------------------------------
+
+class SearXNGProvider:
+    name = "searxng"
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 15.0,
+        engines: str = "",
+        auth_header: str = "",
+    ) -> None:
+        self.base_url = (base_url or "").rstrip("/")
+        self.timeout = timeout
+        self.engines = (engines or "").strip()
+        self.auth_header = (auth_header or "").strip()
+
+    def _normalized_base_url(self) -> str:
+        """Scheme+netloc+path, credentials/query/fragment stripped.
+
+        Two providers pointed at the same host-path but different credentials
+        or query strings share a cache blob; a different path does not.
+        """
+        raw = (self.base_url or "").strip()
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return raw.rstrip("/")
+        if not parts.scheme and not parts.netloc:
+            return raw.rstrip("/")
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        netloc = parts.hostname or ""
+        if port:
+            netloc = f"{netloc}:{port}"
+        return f"{parts.scheme}://{netloc}{parts.path.rstrip('/')}"
+
+    def cache_key_extra(self) -> str:
+        """Config that changes the request: base URL + sorted engines.
+
+        Folded into the provider cache key so switching SEARXNG_URL or
+        SEARXNG_ENGINES never returns another instance's results.
+        """
+        engines = ",".join(
+            sorted(e.strip() for e in (self.engines or "").split(",") if e.strip())
+        )
+        return f"{self._normalized_base_url()}|{engines}"
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {"Accept": "application/json"}
+        auth = self.auth_header
+        if not auth:
+            return headers
+        if auth.lower().startswith("bearer "):
+            headers["Authorization"] = auth
+        elif ":" in auth:
+            key, _, value = auth.partition(":")
+            if key.strip():
+                headers[key.strip()] = value.strip()
+        else:
+            headers["Authorization"] = f"Bearer {auth}"
+        return headers
+
+    def _fetch(self, query: str, limit: int) -> List[ProviderResult]:
+        params: Dict[str, Any] = {
+            "q": query,
+            "format": "json",
+            "categories": "general",
+        }
+        if self.engines:
+            params["engines"] = self.engines
+        try:
+            with httpx.Client(
+                timeout=self.timeout, headers=self._headers()
+            ) as client:
+                resp = client.get(f"{self.base_url}/search", params=params)
+                if resp.status_code != 200:
+                    logger.warning("SearXNG returned HTTP %s", resp.status_code)
+                    return []
+                data = resp.json()
+        except Exception as e:
+            logger.warning("SearXNG network error: %s", e)
+            return []
+
+        results: List[ProviderResult] = []
+        for r in (data.get("results") or [])[:limit]:
+            if not isinstance(r, dict):
+                continue
+            url = r.get("url") or ""
+            if not url:
+                continue
+            results.append(
+                ProviderResult(
+                    title=r.get("title") or "",
+                    url=url,
+                    snippet=r.get("content") or r.get("snippet") or "",
+                    source=self.name,
+                    score=r.get("score"),
+                )
+            )
+        return results
+
+    @cached_search
+    def search(self, query: str, limit: int = 10) -> List[ProviderResult]:
+        return self._fetch(query, limit)
+
+    def search_forums(self, query: str, limit: int = 8) -> List[ProviderResult]:
+        """Two targeted ``site:`` sweeps over curated primary-history domains.
+
+        Cached under ``kind='search_forums'`` and deduped by URL across both
+        sweeps so a domain appearing in both batches is one voice.
+        """
+
+        def fetch() -> List[Dict[str, Any]]:
+            out: List[ProviderResult] = []
+            seen: set = set()
+            for batch in _SEARXNG_FORUM_BATCHES:
+                clauses = " OR ".join(f"site:{d}" for d in batch)
+                site_query = f"{query} ({clauses})"
+                for r in self._fetch(site_query, limit):
+                    if r.url and r.url not in seen:
+                        seen.add(r.url)
+                        out.append(r)
+            return [r.to_dict() for r in out[:limit]]
+
+        payload = cached_payload(
+            provider=self.name,
+            kind="search_forums",
+            query=query,
+            extra=f"{limit}|{self.cache_key_extra()}",
+            fetch=fetch,
+        )
+        return _results_from_payload(payload, self.name)
 
 
 # ---------------------------------------------------------------------------
@@ -462,14 +732,31 @@ def get_research_providers() -> List[ResearchProvider]:
 
     Order:
       1. Tavily       (if TAVILY_API_KEY set)
-      2. Perplexity   (if PERPLEXITY_API_KEY set)
-      3. DuckDuckGo   (always, free)
-      4. Wikipedia    (always, free fallback)
+      2. SearXNG      (if SEARXNG_URL set)
+      3. Perplexity   (if PERPLEXITY_API_KEY set)
+      4. DuckDuckGo   (always, free)
+      5. Wikipedia    (always, free fallback)
     """
     providers: List[ResearchProvider] = []
     tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
     if tavily_key:
         providers.append(TavilyProvider(tavily_key))
+    searxng_url = os.environ.get("SEARXNG_URL", "").strip()
+    if searxng_url:
+        try:
+            searxng_timeout = float(
+                os.environ.get("SEARXNG_TIMEOUT", "15") or "15"
+            )
+        except (TypeError, ValueError):
+            searxng_timeout = 15.0
+        providers.append(
+            SearXNGProvider(
+                searxng_url,
+                timeout=searxng_timeout,
+                engines=os.environ.get("SEARXNG_ENGINES", ""),
+                auth_header=os.environ.get("SEARXNG_AUTH_HEADER", ""),
+            )
+        )
     pplx_key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
     if pplx_key:
         providers.append(PerplexityProvider(pplx_key))

@@ -187,7 +187,12 @@ class TestLLMUsageAccounting:
 
     def test_usage_counted_even_when_response_parses_to_nothing(self, monkeypatch):
         """Spend is real even when the response yields zero claims — the
-        accounting must not depend on extraction success."""
+        accounting must not depend on extraction success.
+
+        Phase A: the zero-parents fallback runs its own LLM pass over the
+        newly discovered evidence, so an extraction that produced nothing
+        can legitimately spend twice (main pass + targeted fallback).
+        """
         monkeypatch.setattr(orch_mod, "llm_configured", lambda: True)
         monkeypatch.setattr(
             orch_mod,
@@ -200,5 +205,5 @@ class TestLLMUsageAccounting:
 
         assert run.error is None
         assert not run.lineage_claims
-        assert run.llm_usage["calls"] == 1
-        assert run.llm_usage["total_tokens"] == 120
+        assert run.llm_usage["calls"] == 2
+        assert run.llm_usage["total_tokens"] == 240
