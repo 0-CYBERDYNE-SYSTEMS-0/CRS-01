@@ -22,6 +22,7 @@ import {
   type LineageClaim,
 } from "@/lib/types";
 import { computeWheelData } from "@/components/GraphCanvas";
+import ShareCardMenu from "@/components/ShareCardMenu";
 
 // =============================================================================
 // ReportView — the research dossier as a full-width editorial page.
@@ -657,6 +658,9 @@ export default function ReportView({
   const subjectPct = Math.round((center?.data.confidence ?? 0) * 100);
   // Missing tier falls back to ANECDOTAL — never assert an unearned tier.
   const subjectTier = (center?.data.trust_tier as TrustTier) ?? "ANECDOTAL";
+  // The share card speaks the RAW recorded tier: an absent tier is shared as
+  // "unrated" rather than dressed up as derived ANECDOTAL.
+  const rawSubjectTier = center?.data.trust_tier as TrustTier | undefined;
   const origin = ((center?.data.origin as string) || "researched").toUpperCase();
   const curatedNote = center?.data.curated_note as string | null | undefined;
   const curatedTier = center?.data.curated_tier as TrustTier | null | undefined;
@@ -730,6 +734,24 @@ export default function ReportView({
   for (const g of subjectGroups) g.assertion = `${name} = ${g.parents.join(" × ")}`;
   // 2+ distinct parent sets asserted for the subject = conflicting accounts.
   const conflictingAccounts = subjectGroups.length >= 2;
+  // A CONTRADICTED verdict, a disagreeing lineage edge, or 2+ asserted parent
+  // sets all mean the sources do NOT agree. Joining them into "A × B × C"
+  // would invent a cross no source ever asserted, so the share card names the
+  // dispute instead and the parentage stays out of the citation.
+  const subjectLineageDisputed = response.edges.some(
+    (e) =>
+      e.type === "CHILD_OF" &&
+      e.source === response.center_node_id &&
+      e.data?.agreement === "disagreement"
+  );
+  const shareHasConflicts =
+    subjectTier === "CONTRADICTED" || conflictingAccounts || subjectLineageDisputed;
+  // Share citation parentage: stated only when there is exactly one agreed
+  // account.
+  const shareParents =
+    !shareHasConflicts && subjectGroups.length === 1
+      ? subjectGroups[0].parents.join(" × ")
+      : undefined;
   // Other strains' assertions stay on record but out of the subject's way —
   // the dossier is the subject's; neighbors collapse into one disclosure.
   const relatedGroups = lineageGroups.filter((g) => !subjectKeys.has(normKey(g.child)));
@@ -826,9 +848,20 @@ export default function ReportView({
           >
             ← Back to graph
           </button>
-          <span className="text-[10px] uppercase tracking-[0.2em]" style={{ color: INK_FAINT, fontFamily: SANS }}>
-            Research Dossier · {origin}
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="text-[10px] uppercase tracking-[0.2em]" style={{ color: INK_FAINT, fontFamily: SANS }}>
+              Research Dossier · {origin}
+            </span>
+            <ShareCardMenu
+              slug={response.slug}
+              name={name}
+              tier={rawSubjectTier}
+              parentsText={shareParents}
+              hasConflicts={shareHasConflicts}
+              sourcesCount={sourcesConsulted}
+              theme="paper"
+            />
+          </div>
         </div>
 
         {/* ── Paper sheet ─────────────────────────────────────── */}

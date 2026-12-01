@@ -2,6 +2,7 @@
 
 import { WHEEL_CLAIM_LIMIT } from "@/components/GraphCanvas";
 import ConflictsPanel from "@/components/ConflictsPanel";
+import ShareCardMenu from "@/components/ShareCardMenu";
 import {
   getTrustTierColor,
   type NeighborhoodResponse,
@@ -44,16 +45,43 @@ export default function SubjectRail({
   const origin = (center?.data.origin as string) || "";
   const summary = (center?.data.summary as string) || "";
 
+  // A disagreement is a fact about the sources, not a display preference. The
+  // subject is contradicted either by its own verdict or by a lineage edge
+  // that disagrees. Two different parent sets are two different claims and
+  // must never be merged into a cross no source ever asserted.
+  const contradicted = tier === "CONTRADICTED";
+  const hasDisagreements = response.edges.some(
+    (e) => e.data?.agreement === "disagreement"
+  );
+  const subjectLineageEdges = response.edges.filter(
+    (e) => e.type === "CHILD_OF" && e.source === response.center_node_id
+  );
+  const subjectLineageDisputed = subjectLineageEdges.some(
+    (e) => e.data?.agreement === "disagreement"
+  );
+  const shareHasConflicts = contradicted || subjectLineageDisputed;
+
+  // Observed parentage for the share card/citation: only CHILD_OF edges that
+  // START at the subject, and only when the sources actually agree. A disputed
+  // set is never flattened into "A × B × C".
+  const nameById = new Map(
+    response.nodes.map((n) => [n.id, String(n.data.name ?? n.label ?? n.id)])
+  );
+  const parentNames: string[] = [];
+  if (!shareHasConflicts) {
+    for (const e of subjectLineageEdges) {
+      const parentName = nameById.get(e.target) ?? e.target;
+      if (parentName && !parentNames.includes(parentName)) parentNames.push(parentName);
+    }
+  }
+  const parentsText = parentNames.length > 0 ? parentNames.join(" × ") : undefined;
+
   const engines = new Set<string>();
   for (const e of response.edges) {
     for (const d of e.data?.source_domains ?? []) engines.add(d);
   }
   // Audit drill-down: when the subject's verdict is CONTRADICTED — or any
   // edge disagrees — expose WHO says WHAT straight in the rail.
-  const contradicted = tier === "CONTRADICTED";
-  const hasDisagreements = response.edges.some(
-    (e) => e.data?.agreement === "disagreement"
-  );
   const allClaims = response.nodes.filter((n) => n.type === "Claim");
   const totalClaimCount = allClaims.length;
   const topClaims = [...allClaims]
@@ -66,10 +94,19 @@ export default function SubjectRail({
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">
-      <div className="border-b border-[var(--border)] px-5 py-3">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
         <div className="text-[9px] uppercase tracking-[0.18em] text-[var(--text-faint)]">
           Subject
         </div>
+        <ShareCardMenu
+          slug={response.slug}
+          name={name}
+          tier={tier}
+          parentsText={parentsText}
+          hasConflicts={shareHasConflicts}
+          sourcesCount={response.stats.sources_consulted ?? null}
+          theme="dark"
+        />
       </div>
 
       <div className="flex-1 px-5 py-4">
