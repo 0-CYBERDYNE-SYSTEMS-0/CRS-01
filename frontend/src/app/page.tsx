@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, Suspense, type ReactNode } from "react";
+import { useState, useCallback, useEffect, useRef, Suspense, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   fetchHealth,
@@ -11,6 +11,8 @@ import {
   type StrainListItem,
   type StrainSearchMatch,
   type ResearchSubmitResponse,
+  type NeighborhoodFetchError,
+  type NeighborhoodSuggestion,
 } from "@/lib/api-client";
 import GraphCanvas from "@/components/GraphCanvas";
 import NodeDetailCard from "@/components/NodeDetailCard";
@@ -67,8 +69,13 @@ function HomePageInner() {
   const [neighborhood, setNeighborhood] = useState<NeighborhoodResponse | null>(null);
   const [neighborhoodLoading, setNeighborhoodLoading] = useState(false);
   const [neighborhoodError, setNeighborhoodError] = useState<string | null>(null);
+  // Set only when the fetch failed for a reason OTHER than "not in the KB":
+  // an HTTP 5xx, a 4xx that is not 404, or no response at all. Kept separate
+  // from neighborhoodError (a genuine 404) so the UI never tells the tester
+  // "we have no record for X" when the backend is simply unreachable.
+  const [neighborhoodOutage, setNeighborhoodOutage] = useState<string | null>(null);
   const [notFoundSuggestions, setNotFoundSuggestions] = useState<
-    Array<{ slug: string; name: string; confidence: number }> | null
+    NeighborhoodSuggestion[] | null
   >(null);
 
   // ── Active view tab (Graph · Report · Sources · Dashboard) ────────
@@ -93,6 +100,25 @@ function HomePageInner() {
   //    neighborhood — and every derived tier on it — visibly recomputes.
   const [kbVersion, setKbVersion] = useState(0);
   const refreshKb = useCallback(() => setKbVersion((v) => v + 1), []);
+
+  // ── Research generation guard ──────────────────────────────────────
+  // Every research run captures a sequence number and the strain it was
+  // started for. A response is applied only when it is still the newest run
+  // AND the tester is still on that strain — so a slow run for a strain the
+  // user already navigated away from can never overwrite the active one.
+  const researchSeqRef = useRef(0);
+  const activeStrainRef = useRef(activeStrain);
+  // Guard against re-entrant runs without depending on the `researching`
+  // state value, which would freeze the callback's closure.
+  const researchingRef = useRef(false);
+
+  // Declared before every effect that reads these refs, so a fetch starting
+  // in this commit already sees the new strain; the sequence bump makes any
+  // in-flight research for the previous strain stale immediately.
+  useEffect(() => {
+    activeStrainRef.current = activeStrain;
+    researchSeqRef.current += 1;
+  }, [activeStrain]);
 
   // ── Sync ?view= in the URL when the tab changes ──────────────────
   useEffect(() => {
@@ -150,12 +176,16 @@ function HomePageInner() {
   useEffect(() => {
     setResearchClaims(null);
     setResearching(false);
+    // Clear the in-flight guard too, so a new strain can start research
+    // immediately instead of being blocked by the previous strain's run.
+    researchingRef.current = false;
     setResearchError(null);
     setResearchProvider(null);
     setResearchFromLedger(false);
     setResearchStages(null);
     setPanelOpen(false);
     setNotFoundSuggestions(null);
+    setNeighborhoodOutage(null);
     setSelectedId(null);
   }, [activeStrain]);
 
@@ -165,17 +195,33 @@ function HomePageInner() {
     let cancelled = false;
     setNeighborhoodLoading(true);
     setNeighborhoodError(null);
+    setNeighborhoodOutage(null);
     setNotFoundSuggestions(null);
 
     fetchNeighborhood(activeStrain, 2)
       .then((r) => {
         if (cancelled) return;
         setNeighborhood(r);
+        setNeighborhoodOutage(null);
       })
-      .catch((e: Error & { suggestions?: Array<{ slug: string; name: string; confidence: number }> }) => {
+      .catch((e: NeighborhoodFetchError) => {
         if (cancelled) return;
         setNeighborhood(null);
 
+        // ONLY a real 404 means "this strain is not in the KB yet". A 5xx,
+        // another 4xx, or an unreachable backend is an outage: surface it
+        // honestly and never fall through to the "no record" story — and
+        // never auto-research against a backend that is down.
+        if (e.status !== 404) {
+          setNeighborhoodError(null);
+          setNotFoundSuggestions(null);
+          setNeighborhoodOutage(
+            e.message || "The CRS-01 backend is unavailable."
+          );
+          return;
+        }
+
+        setNeighborhoodOutage(null);
         const suggs = e.suggestions || [];
         setNotFoundSuggestions(suggs.length ? suggs : null);
 
@@ -193,8 +239,8 @@ function HomePageInner() {
           .catch(() => { /* best-effort */ });
 
         // ── Auto-trigger research — no button click required. The
-        // `researching` guard inside performResearch makes re-entrant
-        // calls (effect re-runs while a run is in flight) no-ops. ─────
+        // researchingRef guard inside performResearch makes re-entrant
+        // calls (effect re-runs while a run is in flight) no-ops. ──────
         setNeighborhoodError(e.message || "Could not load strain");
         performResearch(activeStrain);
       })
@@ -205,8 +251,9 @@ function HomePageInner() {
     return () => {
       cancelled = true;
     };
-    // performResearch omitted: its `researching` guard no-ops re-entry.
-    // Listing it would refetch the neighborhood whenever that flag flips.
+    // performResearch is a refs-only, identity-stable callback (useCallback([]))
+    // declared below this effect, so it cannot be listed here; its sequence +
+    // strain guard no-ops stale re-entry instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeStrain, kbVersion]);
 
@@ -250,51 +297,68 @@ function HomePageInner() {
   }, [selectedId]);
 
   // ── Core research loop (called automatically + manually) ─────────
-  const performResearch = useCallback(
-    async (strain: string) => {
-      if (!strain || researching) return;
-      setResearching(true);
-      setResearchError(null);
-      setResearchClaims(null);
-      setResearchProvider(null);
-      setResearchStages(null);
+  const performResearch = useCallback(async (strain: string) => {
+    if (!strain || researchingRef.current) return;
 
-      try {
-        const res: ResearchSubmitResponse = await submitResearch(strain, 2, 30);
-        const run = res.run;
+    researchingRef.current = true;
+    const seq = ++researchSeqRef.current;
+    const target = strain;
+    // A response may only be applied while it is still the newest run for
+    // the strain the tester is still looking at.
+    const isStale = () =>
+      seq !== researchSeqRef.current || activeStrainRef.current !== target;
 
-        // lineage_claims already speak the one claim shape the panel
-        // renders — no mapping, no second format. A missing tier falls
-        // back to ANECDOTAL at render time; the frontend never re-derives.
-        setResearchClaims(run.lineage_claims);
+    setResearching(true);
+    setResearchError(null);
+    setResearchClaims(null);
+    setResearchProvider(null);
+    setResearchStages(null);
 
-        setResearchProvider(run.providers_used.join("+"));
-        setResearchStages(run.stages || []);
-        setPanelOpen(true);
+    try {
+      const res: ResearchSubmitResponse = await submitResearch(strain, 2, 30);
+      if (isStale()) return;
+      const run = res.run;
 
-        // If the backend returned a neighborhood from the KB, swap
-        // the canvas to it immediately.
-        if (res.neighborhood) {
-          setNeighborhood(res.neighborhood);
-          setNeighborhoodError(null);
-          setNotFoundSuggestions(null);
-        } else {
-          setNeighborhoodError(`Research completed — ${run.lineage_claims.length} claims, but no graph could be built`);
-        }
+      // lineage_claims already speak the one claim shape the panel
+      // renders — no mapping, no second format. A missing tier falls
+      // back to ANECDOTAL at render time; the frontend never re-derives.
+      setResearchClaims(run.lineage_claims);
 
-        // Refresh suggestion chips so the new strain appears.
-        listStrains(50, 0).then((r) =>
-          setSuggestions(r.items.slice(0, SUGGESTION_LIMIT))
-        ).catch(() => {});
-      } catch (e: unknown) {
-        setResearchError(e instanceof Error ? e.message : "Research failed");
-        setNeighborhoodError(e instanceof Error ? e.message : "Could not load strain");
-      } finally {
+      setResearchProvider(run.providers_used.join("+"));
+      setResearchStages(run.stages || []);
+      setPanelOpen(true);
+
+      // If the backend returned a neighborhood from the KB, swap
+      // the canvas to it immediately.
+      if (res.neighborhood) {
+        setNeighborhood(res.neighborhood);
+        setNeighborhoodError(null);
+        setNeighborhoodOutage(null);
+        setNotFoundSuggestions(null);
+      } else {
+        setNeighborhoodError(`Research completed — ${run.lineage_claims.length} claims, but no graph could be built`);
+      }
+
+      // Refresh suggestion chips so the new strain appears.
+      listStrains(50, 0)
+        .then((r) => {
+          if (isStale()) return;
+          setSuggestions(r.items.slice(0, SUGGESTION_LIMIT));
+        })
+        .catch(() => {});
+    } catch (e: unknown) {
+      if (isStale()) return;
+      setResearchError(e instanceof Error ? e.message : "Research failed");
+      setNeighborhoodError(e instanceof Error ? e.message : "Could not load strain");
+    } finally {
+      // Only the run that still owns the active strain may clear the guard;
+      // otherwise a stale run settling would unblock a newer one mid-flight.
+      if (!isStale()) {
+        researchingRef.current = false;
         setResearching(false);
       }
-    },
-    [researching]
-  );
+    }
+  }, []);
 
   // ── Handlers ───────────────────────────────────────────────────────
   const handleSearchSubmit = useCallback(
@@ -359,7 +423,8 @@ function HomePageInner() {
       ? neighborhood.nodes.find((n) => n.id === selectedId) ?? null
       : null;
   const showResearchPanel =
-    view === "graph" && (researching || (panelOpen && researchClaims !== null));
+    view === "graph" &&
+    (researching || Boolean(researchError) || (panelOpen && researchClaims !== null));
   const claimCount = researchClaims?.length ?? 0;
   const claimSource = researchFromLedger
     ? "from ledger"
@@ -384,7 +449,7 @@ function HomePageInner() {
   const peekName = String(peekNode?.data.name ?? peekNode?.label ?? activeStrain);
   const peekTier = peekNode?.data.trust_tier as TrustTier | undefined;
   const showRailPeek =
-    view === "graph" && !railSheetOpen && (Boolean(neighborhood) || showResearchPanel);
+    view === "graph" && (Boolean(neighborhood) || showResearchPanel);
   // Until the viewport is measured, keep the desktop rail mounted (it is
   // CSS-hidden below md) so a phone open does not flash a 340px column.
   // Once we know it is narrow, unmount that copy so the sheet is the only one.
@@ -542,19 +607,42 @@ function HomePageInner() {
         <div className="flex h-full flex-col md:flex-row">
           {/* ── Graph pane (~70%) ─────────────────────────── */}
           <section className="relative min-h-0 min-w-0 flex-1">
-            {neighborhoodLoading && !neighborhood && !researching && (
+            {neighborhoodLoading && !neighborhood && !researching && !neighborhoodOutage && (
               <CanvasSkeleton strain={activeStrain} />
             )}
 
-            {researching && !neighborhood && (
+            {researching && !neighborhood && !neighborhoodOutage && (
               <PaneNotice
                 title={`Searching the open web for ${activeStrain}…`}
                 subtitle="A claim is kept only when a source states it. They appear here as they're found."
               />
             )}
 
-            {/* Error state — no graph */}
-            {neighborhoodError && !neighborhood && !researching && !researchClaims && (
+            {/* Outage — the backend answered with an error, or not at all.
+                Never rendered as a missing strain, and never replaced by
+                "Pick a strain in the Graph view". */}
+            {neighborhoodOutage && !neighborhood && (
+              <ServiceUnavailableState
+                message={neighborhoodOutage}
+                onRetry={handleRetry}
+              />
+            )}
+
+            {/* Research failure after a 404 — surface the error + retry honestly. */}
+            {researchError && !neighborhoodOutage && !neighborhood && !researching && (
+              <ServiceUnavailableState
+                message={researchError}
+                onRetry={handleResearchClick}
+              />
+            )}
+
+            {/* Genuine 404 — not in the KB yet. */}
+            {neighborhoodError &&
+              !neighborhoodOutage &&
+              !researchError &&
+              !neighborhood &&
+              !researching &&
+              !researchClaims && (
               <EmptyState
                 strain={activeStrain}
                 onRetry={handleRetry}
@@ -604,6 +692,16 @@ function HomePageInner() {
             onBack={() => setView("graph")}
             onDataChanged={refreshKb}
           />
+        ) : neighborhoodOutage ? (
+          <ServiceUnavailableState
+            message={neighborhoodOutage}
+            onRetry={handleRetry}
+          />
+        ) : researchError ? (
+          <ServiceUnavailableState
+            message={researchError}
+            onRetry={handleResearchClick}
+          />
         ) : (
           <NoStrainState
             what="research dossier"
@@ -616,6 +714,16 @@ function HomePageInner() {
       {view === "sources" &&
         (neighborhood ? (
           <SourcesView response={neighborhood} />
+        ) : neighborhoodOutage ? (
+          <ServiceUnavailableState
+            message={neighborhoodOutage}
+            onRetry={handleRetry}
+          />
+        ) : researchError ? (
+          <ServiceUnavailableState
+            message={researchError}
+            onRetry={handleResearchClick}
+          />
         ) : (
           <NoStrainState
             what="source trail"
@@ -705,6 +813,75 @@ function MobileRailSheet({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  // The element focus should return to when the sheet closes.
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  // Latest onClose without re-running the mount/unmount effect (the parent
+  // passes an inline arrow whose identity changes every render).
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    // Remember where focus came from, then move it into the dialog.
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    closeButtonRef.current?.focus();
+
+    const focusable = (root: HTMLElement) =>
+      Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.getClientRects().length > 0);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== "Tab") return;
+
+      const root = sheetRef.current;
+      if (!root) return;
+      const items = focusable(root);
+      if (items.length === 0) {
+        e.preventDefault();
+        root.focus();
+        return;
+      }
+
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const inside = active !== null && root.contains(active);
+
+      if (e.shiftKey) {
+        if (!inside || active === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      // Restore focus only if the previously focused node is still mounted.
+      const previous = previousFocusRef.current;
+      if (previous && previous.isConnected) previous.focus();
+    };
+  }, []);
+
   return (
     <div className="md:hidden">
       <button
@@ -714,16 +891,19 @@ function MobileRailSheet({
         onClick={onClose}
       />
       <aside
+        ref={sheetRef}
         role="dialog"
         aria-modal="true"
         aria-label="Strain details"
-        className="fixed inset-x-0 bottom-0 z-40 flex h-[min(85vh,720px)] flex-col overflow-hidden rounded-t-2xl border-t border-[var(--border)] bg-[#12241B] shadow-[0_-16px_48px_rgba(0,0,0,0.5)]"
+        tabIndex={-1}
+        className="fixed inset-x-0 bottom-0 z-40 flex h-[min(85vh,720px)] flex-col overflow-hidden rounded-t-2xl border-t border-[var(--border)] bg-[#12241B] shadow-[0_-16px_48px_rgba(0,0,0,0.5)] outline-none"
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-2.5">
           <span className="text-[10px] uppercase tracking-[0.16em] text-[var(--text-faint)]">
             Strain details
           </span>
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             className="rounded-md border border-[var(--border)] px-2.5 py-1 text-[11px] uppercase tracking-[0.08em] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -799,6 +979,61 @@ function NoStrainState({
         className="rounded-lg border border-[var(--accent)] bg-[var(--accent)]/10 px-3.5 py-1.5 text-[11px] uppercase tracking-[0.08em] text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/20"
       >
         Open the Graph view →
+      </button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Backend outage — honest about WHY nothing is shown. Distinct from the
+// 404/EmptyState path and from NoStrainState: a 5xx or an unreachable
+// backend must never be dressed up as a missing strain or a missing pick.
+// ---------------------------------------------------------------------------
+
+function ServiceUnavailableState({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex h-full w-full flex-col items-center justify-center gap-5 px-8 text-center"
+      style={{ background: "var(--bg-deep)" }}
+    >
+      <div
+        aria-hidden
+        className="flex h-12 w-12 items-center justify-center rounded-full border text-[22px]"
+        style={{
+          color: "var(--trust-anecdotal)",
+          borderColor: "var(--border)",
+        }}
+      >
+        ⚠
+      </div>
+      <div className="max-w-md">
+        <div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-[var(--text-faint)]">
+          Service unavailable
+        </div>
+        <h2 className="text-[18px] font-medium leading-relaxed text-[var(--text-primary)]">
+          The CRS-01 backend could not be reached.
+        </h2>
+        <p className="mt-2 break-words text-[12px] leading-relaxed text-[var(--text-muted)]">
+          {message}
+        </p>
+        <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--text-faint)]">
+          This is a connection problem, not a missing strain — nothing is being
+          invented to fill the gap.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="rounded-lg border border-[var(--accent)] bg-[var(--accent)]/10 px-3.5 py-1.5 text-[11px] uppercase tracking-[0.08em] text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/20"
+      >
+        Retry
       </button>
     </div>
   );

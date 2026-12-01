@@ -43,6 +43,9 @@ if [ -f frontend/package.json ]; then
     echo "FAIL npm is required for the frontend checks"
     fail=1
   fi
+else
+  printf "\033[1;31mFAIL frontend/package.json missing\033[0m\n"
+  fail=1
 fi
 
 if [ -f backend/pyproject.toml ] || [ -f backend/requirements.txt ]; then
@@ -60,6 +63,9 @@ if [ -f backend/pyproject.toml ] || [ -f backend/requirements.txt ]; then
   else
     run "pytest backend/tests" "$backend_python" -m pytest -q backend/tests
   fi
+else
+  printf "\033[1;31mFAIL backend manifest missing\033[0m\n"
+  fail=1
 fi
 
 exit "$fail"
