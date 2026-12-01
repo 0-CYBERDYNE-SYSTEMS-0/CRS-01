@@ -25,6 +25,7 @@ import EmptyState from "@/components/EmptyState";
 import ViewSwitcher, { type CanvasView } from "@/components/ViewSwitcher";
 import DashboardView from "@/components/DashboardView";
 import MethodologyDrawer from "@/components/MethodologyDrawer";
+import OnboardingTour, { hasSeenTour } from "@/components/OnboardingTour";
 import SubjectRail from "@/components/SubjectRail";
 import type {
   HealthStatus,
@@ -97,6 +98,17 @@ function WorkspaceInner() {
 
   // ── Methodology drawer (the "?" beside the view tabs) ──────────────
   const [methodologyOpen, setMethodologyOpen] = useState(false);
+
+  // ── First-run quick tour ────────────────────────────────────────
+  // The seen-flag lives in localStorage, so it can only be read AFTER mount:
+  // reading it during render would make the server and the first client
+  // render disagree (hydration mismatch). First-time visitors get the card;
+  // everyone else never renders it at all.
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
+  useEffect(() => {
+    if (!hasSeenTour()) setTourOpen(true);
+  }, []);
 
   // Phone sheet for the strain rail. Desktop keeps the rail in the column;
   // below md the same body opens from the peek bar (and on node select).
@@ -300,7 +312,7 @@ function WorkspaceInner() {
   useEffect(() => {
     if (!selectedId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelectedId(null);
+      if (e.key === "Escape" && !e.defaultPrevented) setSelectedId(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -749,7 +761,27 @@ function WorkspaceInner() {
     <MethodologyDrawer
       open={methodologyOpen}
       onClose={() => setMethodologyOpen(false)}
+      onReplayTour={() => {
+        setMethodologyOpen(false);
+        setTourStep(0);
+        setTourOpen(true);
+      }}
     />
+
+    {/* Non-blocking first-run card. Hidden while the strain rail sheet or the
+        methodology drawer is open, while preserving step progress across
+        temporary hide; positioned clear of the mobile RailPeek bar. */}
+    {tourOpen && !railSheetOpen && !methodologyOpen && (
+      <OnboardingTour
+        step={tourStep}
+        onStepChange={setTourStep}
+        offsetForPeek={showRailPeek}
+        onClose={() => {
+          setTourOpen(false);
+          setTourStep(0);
+        }}
+      />
+    )}
     </div>
   );
 }
