@@ -15,6 +15,12 @@ def scratch_stores(tmp_path, monkeypatch):
     also redirects the raw dumps. Opt-in fixtures (seeded_kb) run after this
     one and may re-point CRS_KB_PATH.
     """
+    # Ensure src.config's one-time load_dotenv() runs BEFORE we clear external
+    # provider keys below, so a developer's local .env can never leak live API
+    # keys or LAN URLs into offline tests (SPEC §8.8). Opt-in live runs
+    # (CRS_LIVE_TESTS=1) keep their configured keys.
+    import src.config  # noqa: F401
+
     monkeypatch.setenv("CRS_KB_PATH", str(tmp_path / "crs01_scratch.db"))
     monkeypatch.setenv(
         "CRS_PROVIDER_CACHE_PATH", str(tmp_path / "provider_cache.db")
@@ -30,9 +36,23 @@ def scratch_stores(tmp_path, monkeypatch):
     # fallback (which is the always-available path anyway). Tests that need
     # the model path monkeypatch the adapter directly.
     monkeypatch.setenv("CRS_DECISION_ENABLED", "false")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("JEV_API_KEY", raising=False)
-    monkeypatch.delenv("JEV_BASE_URL", raising=False)
+    if os.environ.get("CRS_LIVE_TESTS", "").strip() not in ("1", "true", "yes"):
+        for _var in (
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "PERPLEXITY_API_KEY",
+            "TAVILY_API_KEY",
+            "SEARXNG_URL",
+            "SEARXNG_ENGINES",
+            "SEARXNG_AUTH_HEADER",
+            "JEV_API_KEY",
+            "JEV_BASE_URL",
+            "CRS_LLM_BASE_URL",
+            "CRS_LLM_MODEL",
+            "CRS_DECISION_BASE_URL",
+            "CRS_DECISION_MODEL",
+        ):
+            monkeypatch.delenv(_var, raising=False)
     from src.ingestion.research import orchestrator as research_orchestrator
 
     ledger = tmp_path / "ingest_ledger.jsonl"
