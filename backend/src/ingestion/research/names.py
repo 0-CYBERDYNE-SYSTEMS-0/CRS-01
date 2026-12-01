@@ -88,6 +88,9 @@ def is_junk_child_name(child: str, subject_query: str) -> bool:
 
 # Fragments that mark a *parent* name as scraped prose rather than a
 # cultivar ("known in some sources as Chemdawg" → "sources as Chemdawg").
+# The second group is the vocabulary of a lineage sentence itself:
+# an extracted "parent" like "cross", "strain", "genetics" or
+# "together" is the sentence talking, not a name.
 _JUNK_PARENT_TOKENS = (
     "as",
     "of",
@@ -100,6 +103,42 @@ _JUNK_PARENT_TOKENS = (
     "named",
     "also",
     "some",
+    # Lineage-sentence vocabulary that is never a cultivar name.
+    "strain",
+    "strains",
+    "hybrid",
+    "cross",
+    "crosses",
+    "crossed",
+    "crossing",
+    "parent",
+    "parents",
+    "genetics",
+    "lineage",
+    "result",
+    "plant",
+    "plants",
+    "together",
+    "these",
+    "those",
+    "them",
+    "they",
+    "this",
+    "that",
+    "which",
+    "where",
+    "its",
+    "their",
+    "with",
+    "from",
+    "into",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
 )
 
 

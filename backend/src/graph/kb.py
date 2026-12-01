@@ -231,6 +231,14 @@ def connect() -> sqlite3.Connection:
             ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
             ("quarantine_reason", "TEXT"),
             ("role", "TEXT"),
+            # System One advisory annotations (Issue #9). Ordering/shading
+            # signals only — they never gate a write and never feed
+            # recompute()/claim_tier().
+            ("signal_score", "REAL"),
+            ("signal_grade", "TEXT"),
+            ("relation_class", "TEXT"),
+            ("decision_model", "TEXT"),
+            ("echo_flag", "INTEGER"),
         ),
     )
     _ensure_columns(
@@ -239,6 +247,11 @@ def connect() -> sqlite3.Connection:
         (
             ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
             ("quarantine_reason", "TEXT"),
+            ("signal_score", "REAL"),
+            ("signal_grade", "TEXT"),
+            ("relation_class", "TEXT"),
+            ("decision_model", "TEXT"),
+            ("echo_flag", "INTEGER"),
         ),
     )
     _ensure_columns(
@@ -598,6 +611,14 @@ def set_source_archive(
     return dict(row) if row else None
 
 
+def _norm_echo(value: Any) -> Optional[int]:
+    """Tri-state echo flag: True/False when the engine decided, NULL when
+    no decision was recorded (absent is absent, honestly)."""
+    if value is None or value == "":
+        return None
+    return 1 if value else 0
+
+
 def record_lineage_observation(
     conn: sqlite3.Connection,
     child_name: str,
@@ -609,6 +630,11 @@ def record_lineage_observation(
     engine: str = "",
     excerpt: str = "",
     role: Optional[str] = None,
+    signal_score: Optional[float] = None,
+    signal_grade: str = "",
+    relation_class: str = "",
+    decision_model: str = "",
+    echo_flag: Any = None,
 ) -> None:
     """One raw (child ← parent) observation from one source URL.
 
@@ -616,25 +642,45 @@ def record_lineage_observation(
     writes against the canonical strain. Unknown names keep their observed
     slug (the unresolved-parent gate then holds them). Role is stored only
     when explicit; ON CONFLICT never overwrites a previously recorded role.
+
+    The ``signal_*`` / ``relation_class`` / ``decision_model`` / ``echo_flag``
+    kwargs are System One ADVISORY annotations: they shade and order the UI,
+    never gate a write, never reach recompute()/claim_tier(). Newest
+    non-null judgement wins on re-observation.
     """
     child = lookup_canonical_slug(conn, child_name) or normalize_slug(child_name)
     parent = lookup_canonical_slug(conn, parent_name) or normalize_slug(parent_name)
     if not child or not parent or child == parent:
         return
     stored_role = _norm_role(role)
+    score = None
+    try:
+        if signal_score is not None and signal_score != "":
+            score = max(0.0, min(1.0, float(signal_score)))
+    except (TypeError, ValueError):
+        score = None
     conn.execute(
         """
         INSERT INTO lineage_sources (child_slug, parent_slug, source_url,
                                      source_title, engine, confidence,
-                                     excerpt, observed_at, role)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                     excerpt, observed_at, role,
+                                     signal_score, signal_grade,
+                                     relation_class, decision_model, echo_flag)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(child_slug, parent_slug, source_url) DO UPDATE SET
             confidence = MAX(lineage_sources.confidence, excluded.confidence),
             excerpt    = COALESCE(NULLIF(excluded.excerpt, ''), lineage_sources.excerpt),
-            role       = COALESCE(lineage_sources.role, excluded.role)
+            role       = COALESCE(lineage_sources.role, excluded.role),
+            signal_score   = COALESCE(excluded.signal_score, lineage_sources.signal_score),
+            signal_grade   = COALESCE(NULLIF(excluded.signal_grade, ''), lineage_sources.signal_grade),
+            relation_class = COALESCE(NULLIF(excluded.relation_class, ''), lineage_sources.relation_class),
+            decision_model = COALESCE(NULLIF(excluded.decision_model, ''), lineage_sources.decision_model),
+            echo_flag      = COALESCE(excluded.echo_flag, lineage_sources.echo_flag)
         """,
         (child, parent, source_url, source_title, engine,
-         confidence, excerpt, _now(), stored_role),
+         confidence, excerpt, _now(), stored_role,
+         score, signal_grade or None, relation_class or None,
+         decision_model or None, _norm_echo(echo_flag)),
     )
 
 
@@ -648,15 +694,65 @@ def record_claim(
     confidence: float = 0.5,
     source_url: str = "",
     excerpt: str = "",
+    signal_score: Optional[float] = None,
+    signal_grade: str = "",
+    relation_class: str = "",
+    decision_model: str = "",
+    echo_flag: Any = None,
 ) -> None:
+    score = None
+    try:
+        if signal_score is not None and signal_score != "":
+            score = max(0.0, min(1.0, float(signal_score)))
+    except (TypeError, ValueError):
+        score = None
     conn.execute(
         """
         INSERT INTO claims (child_slug, type, value, trust_tier, confidence,
-                            source_url, excerpt, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            source_url, excerpt, created_at,
+                            signal_score, signal_grade, relation_class,
+                            decision_model, echo_flag)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (child_slug, type_, value, trust_tier, confidence,
-         source_url, excerpt, _now()),
+         source_url, excerpt, _now(),
+         score, signal_grade or None, relation_class or None,
+         decision_model or None, _norm_echo(echo_flag)),
+    )
+
+
+def _refresh_claim_advisory(
+    conn: sqlite3.Connection, claim_id: int, claim: Dict[str, Any]
+) -> None:
+    """Refresh ONLY a claim's System One advisory columns from a fresh
+    verdict. The assertion itself (value, source_url, excerpt, trust_tier,
+    created_at) is immutable here: System One shades a claim, it never
+    rewrites one — and never the human-only trust tier. Newest non-null
+    judgement wins, mirroring ``record_lineage_observation``."""
+    score = None
+    try:
+        if claim.get("signal_score") is not None and claim.get("signal_score") != "":
+            score = max(0.0, min(1.0, float(claim["signal_score"])))
+    except (TypeError, ValueError):
+        score = None
+    conn.execute(
+        """
+        UPDATE claims SET
+            signal_score   = COALESCE(?, signal_score),
+            signal_grade   = COALESCE(NULLIF(?, ''), signal_grade),
+            relation_class = COALESCE(NULLIF(?, ''), relation_class),
+            decision_model = COALESCE(NULLIF(?, ''), decision_model),
+            echo_flag      = COALESCE(?, echo_flag)
+        WHERE id = ?
+        """,
+        (
+            score,
+            claim.get("signal_grade") or "",
+            claim.get("relation_class") or "",
+            claim.get("decision_model") or "",
+            _norm_echo(claim.get("echo_flag")),
+            int(claim_id),
+        ),
     )
 
 
@@ -1341,6 +1437,13 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                     engine=c.get("source_engine", ""),
                     excerpt=c.get("snippet_excerpt", ""),
                     role=role,
+                    # System One advisory annotations — passed through
+                    # verbatim (or absent). Never used for gating here.
+                    signal_score=c.get("signal_score"),
+                    signal_grade=c.get("signal_grade") or "",
+                    relation_class=c.get("relation_class") or "",
+                    decision_model=c.get("decision_model") or "",
+                    echo_flag=c.get("echo_flag"),
                 )
                 if not known:
                     written_child = (
@@ -1356,7 +1459,7 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
             if parents:
                 value = f"{child} = " + " × ".join(parents)
                 dedup = conn.execute(
-                    "SELECT 1 FROM claims WHERE child_slug=? AND value=? AND source_url=?",
+                    "SELECT id FROM claims WHERE child_slug=? AND value=? AND source_url=?",
                     (normalize_slug(child), value, c.get("source_url", "")),
                 ).fetchone()
                 if not dedup:
@@ -1365,8 +1468,17 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                         confidence=float(c.get("confidence", 0.5)),
                         source_url=c.get("source_url", ""),
                         excerpt=c.get("snippet_excerpt", ""),
+                        signal_score=c.get("signal_score"),
+                        signal_grade=c.get("signal_grade") or "",
+                        relation_class=c.get("relation_class") or "",
+                        decision_model=c.get("decision_model") or "",
+                        echo_flag=c.get("echo_flag"),
                     )
                     counts["claims"] += 1
+                else:
+                    # A re-observation of an existing assertion: refresh the
+                    # advisory shading only. The raw claim row is immutable.
+                    _refresh_claim_advisory(conn, int(dedup["id"]), c)
 
         # Metadata-only strains (e.g. the subject when no parents were found).
         # The subject is minted only when there is qualifying NON-synthesized
@@ -1530,7 +1642,100 @@ def _person_node(name: str, relation: str = "breeder") -> Dict[str, Any]:
     }
 
 
-def _claim_node(row: sqlite3.Row) -> Dict[str, Any]:
+def _claim_parent_slugs(
+    conn: sqlite3.Connection, claim_value: str
+) -> List[str]:
+    """Canonical parent slugs named by a LINEAGE claim value.
+
+    Claims are stored as ``"Child = A × B"``. Split after ``" = "`` on the
+    spaced ``×`` / ``x`` separator and resolve each display name through
+    slug-or-alias, so the result lines up with ``lineage_sources.parent_slug``
+    (which is canonical). Returns ``[]`` when the value is not a lineage
+    assertion.
+    """
+    _, sep, rhs = (claim_value or "").partition(" = ")
+    if not sep:
+        return []
+    out: List[str] = []
+    for name in re.split(r"\s+[\u00d7x]\s+", rhs):
+        name = name.strip()
+        if not name:
+            continue
+        slug = lookup_canonical_slug(conn, name) or normalize_slug(name)
+        if slug and slug not in out:
+            out.append(slug)
+    return out
+
+
+def _latest_lineage_advisory(
+    conn: sqlite3.Connection,
+    child_slug: str,
+    source_url: str,
+    parent_slugs: Iterable[str],
+) -> Optional[sqlite3.Row]:
+    """Newest System One advisory verdict recorded on raw observations for
+    this (child, source) pair — ONLY when the source's observations on file
+    for this child match the claim's exact parent set (no overlapping sibling
+    assertions like A×B and A×C sharing one URL). Returns None when the full
+    assertion cannot be unambiguously identified."""
+    target_parents = {p for p in parent_slugs if p}
+    if not child_slug or not source_url or not target_parents:
+        return None
+    claim_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM claims "
+        "WHERE child_slug=? AND source_url=? AND type='LINEAGE'",
+        (child_slug, source_url),
+    ).fetchone()["c"]
+    if claim_count != 1:
+        return None
+    obs = conn.execute(
+        "SELECT parent_slug, signal_score, signal_grade, relation_class, "
+        "decision_model, echo_flag, observed_at FROM lineage_sources "
+        "WHERE child_slug=? AND source_url=? "
+        "ORDER BY (signal_score IS NULL), signal_score DESC, observed_at DESC",
+        (child_slug, source_url),
+    ).fetchall()
+    if not obs:
+        return None
+    amap = _alias_map(conn)
+    observed_parents = {_canon_slug(amap, r["parent_slug"]) for r in obs if r["parent_slug"]}
+    if observed_parents != target_parents:
+        return None
+    return obs[0]
+
+
+def _claim_node(row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    # Advisory shading lives on the claim row, but a claim written before
+    # the decision engine ran (or whose row was never refreshed) can still
+    # have raw observations carrying the verdict. Pull it from
+    # lineage_sources when the claim's own columns are absent — advisory
+    # fields only; the assertion and its tier are never touched. Only a
+    # LINEAGE claim is matched, and only against observations for the very
+    # parents it names, so a non-lineage claim (or a sibling assertion on
+    # the same URL) inherits nothing.
+    advisory: Dict[str, Any] = {
+        "signal_score": row["signal_score"] if "signal_score" in row.keys() else None,
+        "signal_grade": row["signal_grade"] if "signal_grade" in row.keys() else None,
+        "relation_class": row["relation_class"] if "relation_class" in row.keys() else None,
+        "decision_model": row["decision_model"] if "decision_model" in row.keys() else None,
+        "echo_flag": row["echo_flag"] if "echo_flag" in row.keys() else None,
+    }
+    claim_type = row["type"] if "type" in row.keys() else None
+    if (
+        conn is not None
+        and claim_type == "LINEAGE"
+        and any(v is None for v in advisory.values())
+    ):
+        fresh = _latest_lineage_advisory(
+            conn,
+            row["child_slug"],
+            row["source_url"],
+            _claim_parent_slugs(conn, row["value"]),
+        )
+        if fresh is not None:
+            for key in advisory:
+                if advisory[key] is None and fresh[key] is not None:
+                    advisory[key] = fresh[key]
     return {
         "id": f"claim::{row['id']}",
         "type": "Claim",
@@ -1554,6 +1759,18 @@ def _claim_node(row: sqlite3.Row) -> Dict[str, Any]:
             "source_kind": row["source_kind"] if "source_kind" in row.keys() else None,
             "author_handle": row["author_handle"] if "author_handle" in row.keys() else None,
             "published_at": row["published_at"] if "published_at" in row.keys() else None,
+            # System One advisory grade for this assertion (NULL when no
+            # decision engine ran — absent is absent). Shading only: it
+            # never outranks the human-only trust_tier above.
+            "signal_score": advisory["signal_score"],
+            "signal_grade": advisory["signal_grade"],
+            "relation_class": advisory["relation_class"],
+            "decision_model": advisory["decision_model"],
+            "echo_flag": (
+                bool(advisory["echo_flag"])
+                if advisory["echo_flag"] is not None
+                else None
+            ),
             "origin": "researched",
             "relation": "claim",
         },
@@ -1736,7 +1953,7 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                     ).fetchall()
             claim_child_by_id: Dict[int, str] = {}
             for cr in claim_rows:
-                cn = _claim_node(cr)
+                cn = _claim_node(cr, conn)
                 nodes[cn["id"]] = cn
                 claim_child_by_id[cr["id"]] = cr["child_slug"]
                 if cr["source_url"]:
@@ -1831,7 +2048,9 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
         obs = conn.execute(
             "SELECT ls.parent_slug, ls.source_url, ls.source_title, ls.engine, "
             "ls.confidence, ls.excerpt, ls.observed_at, ls.role, s.wayback_url, "
-            "s.source_kind, s.author_handle, s.published_at "
+            "s.source_kind, s.author_handle, s.published_at, "
+            "ls.signal_score, ls.signal_grade, ls.relation_class, "
+            "ls.decision_model, ls.echo_flag "
             "FROM lineage_sources ls "
             "LEFT JOIN sources s ON s.url = ls.source_url "
             f"WHERE ls.child_slug IN ({placeholders}) AND NOT ls.quarantined "
@@ -1866,6 +2085,13 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
             "source_kind": o["source_kind"],
             "author_handle": o["author_handle"],
             "published_at": o["published_at"],
+            # System One advisory annotation for this observation (None when
+            # no decision engine ran). Never a trust signal.
+            "signal_score": o["signal_score"] if "signal_score" in o.keys() else None,
+            "signal_grade": o["signal_grade"] if "signal_grade" in o.keys() else None,
+            "relation_class": o["relation_class"] if "relation_class" in o.keys() else None,
+            "decision_model": o["decision_model"] if "decision_model" in o.keys() else None,
+            "echo_flag": bool(o["echo_flag"]) if "echo_flag" in o.keys() and o["echo_flag"] is not None else None,
         })
 
     edges_out: List[Dict[str, Any]] = []
@@ -1935,11 +2161,21 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
         child_spellings = {norm} | {s for s, c in amap.items() if c == norm}
         placeholders = ",".join("?" * len(child_spellings))
         rows = conn.execute(
-            "SELECT parent_slug, source_url, source_title, engine, observed_at "
+            "SELECT parent_slug, source_url, source_title, engine, observed_at, "
+            "signal_score, signal_grade, relation_class, decision_model, echo_flag "
             f"FROM lineage_sources WHERE child_slug IN ({placeholders}) "
             "AND NOT quarantined",
             tuple(child_spellings),
         ).fetchall()
+
+        # Advisory grade ordering is owned by decision_engine (single
+        # implementation); imported lazily so the graph layer keeps no
+        # import-time dependency on the research package.
+        try:
+            from ..ingestion.research.decision_engine import grade_rank
+        except Exception:  # noqa: BLE001 — grading is advisory only
+            def grade_rank(_grade: Optional[str]) -> int:
+                return 99
 
         # url → assertion (set of parents) + source metadata.
         url_parents: Dict[str, Set[str]] = {}
@@ -1948,13 +2184,43 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
             url = r["source_url"]
             url_parents.setdefault(url, set()).add(_canon_slug(amap, r["parent_slug"]))
             meta = url_meta.setdefault(
-                url, {"title": "", "engine": "", "observed_at": 0}
+                url,
+                {
+                    "title": "",
+                    "engine": "",
+                    "observed_at": 0,
+                    "signal_score": None,
+                    "signal_grade": None,
+                    "relation_class": None,
+                    "decision_model": None,
+                    "echo_flag": None,
+                },
             )
             if r["source_title"] and not meta["title"]:
                 meta["title"] = r["source_title"]
             if r["engine"] and not meta["engine"]:
                 meta["engine"] = r["engine"]
             meta["observed_at"] = max(meta["observed_at"], r["observed_at"])
+            score = r["signal_score"] if "signal_score" in r.keys() else None
+            if score is not None and (
+                meta["signal_score"] is None or score > meta["signal_score"]
+            ):
+                meta["signal_score"] = score
+            grade = r["signal_grade"] if "signal_grade" in r.keys() else None
+            if grade and (
+                meta["signal_grade"] is None
+                or grade_rank(grade) < grade_rank(meta["signal_grade"])
+            ):
+                meta["signal_grade"] = grade
+            for key in ("relation_class", "decision_model"):
+                value = r[key] if key in r.keys() else None
+                if value and not meta[key]:
+                    meta[key] = value
+            echo = r["echo_flag"] if "echo_flag" in r.keys() else None
+            if echo:
+                meta["echo_flag"] = True
+            elif echo is not None and meta["echo_flag"] is None:
+                meta["echo_flag"] = False
 
         # Sources grouped by the tuple they assert.
         tuple_sources: Dict[frozenset, List[Dict[str, Any]]] = {}
@@ -1965,6 +2231,11 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 "title": meta["title"],
                 "engine": meta["engine"],
                 "observed_at": meta["observed_at"],
+                "signal_score": meta["signal_score"],
+                "signal_grade": meta["signal_grade"],
+                "relation_class": meta["relation_class"],
+                "decision_model": meta["decision_model"],
+                "echo_flag": meta["echo_flag"],
             })
 
         keys = sorted(tuple_sources, key=lambda fs: sorted(fs))
@@ -2005,9 +2276,12 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 name_map[r["slug"]] = r["name"]
 
     conflicts: List[Dict[str, Any]] = []
+    echo_urls = {
+        url for url, meta in url_meta.items() if meta.get("echo_flag")
+    }
     for comp in sorted(conflict_components, key=lambda c: sorted(keys[c[0]])):
         comp_keys = sorted((keys[i] for i in comp), key=lambda fs: sorted(fs))
-        conflicts.append({
+        conflict = {
             "child": norm,
             "child_name": child_name,
             "summary": (
@@ -2025,8 +2299,40 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 }
                 for fs in comp_keys
             ],
-        })
+        }
+        # System One advisory category for the dispute (never a tier).
+        conflict.update(_classify_conflict_pair(comp_keys, tuple_sources, echo_urls))
+        conflicts.append(conflict)
     return conflicts
+
+
+def _classify_conflict_pair(
+    comp_keys: List[frozenset],
+    tuple_sources: Dict[frozenset, List[Dict[str, Any]]],
+    echo_urls: Set[str],
+) -> Dict[str, Any]:
+    """Advisory conflict_class for one conflicting component.
+
+    Classifies the first two distinct assertions through the single
+    implementation in decision_engine (lazy import, fail-open to a
+    deterministic verdict). A classification failure yields NO advisory
+    keys at all — absent stays absent.
+    """
+    if len(comp_keys) < 2:
+        return {}
+    try:
+        from ..ingestion.research.decision_engine import classify_conflict
+
+        a = {"parents": sorted(comp_keys[0]), "sources": tuple_sources[comp_keys[0]]}
+        b = {"parents": sorted(comp_keys[1]), "sources": tuple_sources[comp_keys[1]]}
+        verdict = classify_conflict(a, b, echo_urls=echo_urls)
+        return {
+            "conflict_class": verdict.get("conflict_class"),
+            "conflict_rationale": verdict.get("rationale"),
+            "decision_model": verdict.get("decision_model"),
+        }
+    except Exception:  # noqa: BLE001 — classification is advisory only
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -2435,6 +2741,12 @@ def pending_parents(limit: int = 200) -> Dict[str, Any]:
             "LIMIT ?",
             (UNRESOLVED_PARENT, limit),
         ).fetchall()
+        # Real KB strains — the ONLY candidates a suggestion may return.
+        # A suggestion is a pointer for a curator, never an auto-resolve.
+        candidates = [
+            {"slug": r["slug"], "name": r["name"]}
+            for r in conn.execute("SELECT slug, name FROM strains").fetchall()
+        ]
 
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     order: List[str] = []
@@ -2462,10 +2774,29 @@ def pending_parents(limit: int = 200) -> Dict[str, Any]:
                 "parent_name": _slug_display_name(parent),
                 "observation_count": len(grouped[parent]),
                 "children": grouped[parent],
+                "suggestion": _suggest_parent(
+                    _slug_display_name(parent), candidates
+                ),
             }
             for parent in order
         ],
     }
+
+
+def _suggest_parent(
+    parent_name: str, candidates: List[Dict[str, str]]
+) -> Optional[Dict[str, Any]]:
+    """Advisory 'did you mean this existing strain?' for a gated parent.
+
+    Lazy import + fail-open: a suggestion is a convenience for the curator,
+    never a path to materializing a parent.
+    """
+    try:
+        from ..ingestion.research.decision_engine import suggest_pending_parent
+
+        return suggest_pending_parent(parent_name, candidates=candidates)
+    except Exception:  # noqa: BLE001 — suggestion is advisory only
+        return None
 
 
 # ---------------------------------------------------------------------------

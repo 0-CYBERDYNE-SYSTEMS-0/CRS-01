@@ -7,9 +7,12 @@ import { formatDate, relativeTime } from "@/lib/time";
 import {
   CURATABLE_TIERS,
   TRUST_TIER_META,
+  getRelationClassLabel,
+  getSignalGradeLabel,
   getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
+  isNoiseGrade,
   isPrimaryHistorySource,
   isSafeHttpUrl,
   sourceDomain,
@@ -404,6 +407,10 @@ interface ProvenanceSource {
   sourceKind: string | null;
   authorHandle: string | null;
   publishedAt: string | null;
+  // System One advisory verdicts (Issue #9) — null unless an engine ran.
+  signalGrade: string | null;
+  relationClass: string | null;
+  echoFlag: boolean;
 }
 
 interface ProvenanceCard {
@@ -438,6 +445,9 @@ function cardSources(claims: NeighborhoodNode[]): ProvenanceSource[] {
         sourceKind: null,
         authorHandle: null,
         publishedAt: null,
+        signalGrade: null,
+        relationClass: null,
+        echoFlag: false,
       };
       byUrl.set(url, entry);
       order.push(url);
@@ -446,6 +456,9 @@ function cardSources(claims: NeighborhoodNode[]): ProvenanceSource[] {
     if (!entry.sourceKind && c.data.source_kind) entry.sourceKind = String(c.data.source_kind);
     if (!entry.authorHandle && c.data.author_handle) entry.authorHandle = String(c.data.author_handle);
     if (!entry.publishedAt && c.data.published_at) entry.publishedAt = String(c.data.published_at);
+    if (!entry.signalGrade && c.data.signal_grade) entry.signalGrade = String(c.data.signal_grade);
+    if (!entry.relationClass && c.data.relation_class) entry.relationClass = String(c.data.relation_class);
+    if (c.data.echo_flag === true) entry.echoFlag = true;
     const wayback = String((c.data.wayback_url as string) || "").trim();
     if (!entry.waybackUrl && wayback && wayback !== url) entry.waybackUrl = wayback;
   }
@@ -464,6 +477,9 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
   const renderSource = (s: ProvenanceSource) => {
     const kindLabel = getSourceKindLabel(s.sourceKind);
     const primaryHistory = isPrimaryHistorySource(s.sourceKind);
+    const gradeLabel = getSignalGradeLabel(s.signalGrade);
+    const relationLabel = getRelationClassLabel(s.relationClass);
+    const noise = isNoiseGrade(s.signalGrade);
     return (
       <div key={s.url} className="flex flex-col gap-0.5">
         {isSafeHttpUrl(s.url) ? (
@@ -481,7 +497,7 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
             {providerLabel(s.url) ?? s.url}
           </span>
         )}
-        {(kindLabel || s.authorHandle || s.publishedAt) && (
+        {(kindLabel || s.authorHandle || s.publishedAt || gradeLabel || s.echoFlag || relationLabel) && (
           <div className="flex flex-wrap items-center gap-2">
             {kindLabel && (
               <span
@@ -494,6 +510,33 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
                 title="How this source was classified"
               >
                 {kindLabel}
+              </span>
+            )}
+            {gradeLabel && (
+              <span
+                className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                style={{
+                  color: noise ? INK_FAINT : INK_SOFT,
+                  borderColor: PAPER_EDGE,
+                  fontFamily: SANS,
+                }}
+                title="Advisory signal grade from the decision engine — never a trust tier"
+              >
+                {gradeLabel}
+              </span>
+            )}
+            {s.echoFlag && (
+              <span
+                className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                style={{ color: INK_FAINT, borderColor: PAPER_EDGE, fontFamily: SANS }}
+                title="Closely duplicates another source's text — syndicated copy"
+              >
+                Echoed
+              </span>
+            )}
+            {relationLabel && (
+              <span className="text-[9.5px] italic" style={{ color: INK_FAINT, fontFamily: SERIF }}>
+                {relationLabel}
               </span>
             )}
             {(s.authorHandle || s.publishedAt) && (
@@ -1177,6 +1220,8 @@ export default function ReportView({
               <div className="mb-1 text-[9px] uppercase tracking-[0.1em] text-[var(--trust-anecdotal)]">
                 LINEAGE · {Math.round(c.confidence * 100)}% · {c.source_engine}
                 {c.tier ? ` · ${getTrustTierLabel(c.tier)}` : ""}
+                {c.signal_grade ? ` · ${getSignalGradeLabel(c.signal_grade) ?? c.signal_grade}` : ""}
+                {c.echo_flag ? " · echoed" : ""}
               </div>
               <div className="mb-1 text-[12px] leading-snug">
                 {`${c.child || name} = ${c.parent_a} × ${c.parent_b}${c.extra_parents?.length ? " × " + c.extra_parents.join(" × ") : ""}`}

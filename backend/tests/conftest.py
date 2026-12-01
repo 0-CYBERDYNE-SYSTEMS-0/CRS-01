@@ -25,6 +25,14 @@ def scratch_stores(tmp_path, monkeypatch):
     monkeypatch.setenv("CRS_PAGE_FETCH_ENABLED", "false")
     monkeypatch.setenv("CRS_WAYBACK_CDX_ENABLED", "false")
     monkeypatch.setenv("CRS_INTERNET_ARCHIVE_ENABLED", "false")
+    # Issue #9: the System One decision engine is opt-in. Off by default so
+    # the whole suite stays network-free and exercises the deterministic
+    # fallback (which is the always-available path anyway). Tests that need
+    # the model path monkeypatch the adapter directly.
+    monkeypatch.setenv("CRS_DECISION_ENABLED", "false")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.delenv("JEV_BASE_URL", raising=False)
     from src.ingestion.research import orchestrator as research_orchestrator
 
     ledger = tmp_path / "ingest_ledger.jsonl"

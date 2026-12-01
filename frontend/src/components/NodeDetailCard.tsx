@@ -6,9 +6,12 @@ import { fetchEdgeEvidence } from "@/lib/api-client";
 import { relativeTime } from "@/lib/time";
 import {
   TRUST_TIER_META,
+  getRelationClassLabel,
+  getSignalGradeLabel,
   getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
+  isNoiseGrade,
   isPrimaryHistorySource,
   isSafeHttpUrl,
   nodeKindLabel,
@@ -519,6 +522,9 @@ function EvidenceExpander({
                   {observations.map((o, i) => {
                     const kindLabel = getSourceKindLabel(o.sourceKind);
                     const primaryHistory = isPrimaryHistorySource(o.sourceKind);
+                    const gradeLabel = getSignalGradeLabel(o.signalGrade);
+                    const relationLabel = getRelationClassLabel(o.relationClass);
+                    const noise = isNoiseGrade(o.signalGrade);
                     return (
                     <div
                       key={`${o.sourceUrl}-${o.observedAt}-${i}`}
@@ -551,6 +557,29 @@ function EvidenceExpander({
                             title="How this source was classified"
                           >
                             {kindLabel}
+                          </span>
+                        )}
+                        {gradeLabel && (
+                          <span
+                            className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                            style={{ color: noise ? TEXT_FAINT : TEXT_MUTED, borderColor: BORDER }}
+                            title="Advisory signal grade from the decision engine — never a trust tier"
+                          >
+                            {gradeLabel}
+                          </span>
+                        )}
+                        {o.echoFlag === true && (
+                          <span
+                            className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                            style={{ color: TEXT_FAINT, borderColor: BORDER }}
+                            title="Closely duplicates another source's text — syndicated copy"
+                          >
+                            Echoed
+                          </span>
+                        )}
+                        {relationLabel && (
+                          <span className="text-[9px] italic" style={{ color: TEXT_FAINT }}>
+                            {relationLabel}
                           </span>
                         )}
                         {(o.authorHandle || o.publishedAt) && (
