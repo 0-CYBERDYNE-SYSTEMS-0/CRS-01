@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...graph.agreement import independent_domains
+from .names import canonical_strain_name, is_junk_parent_name
 
 
 # Capitalized-word heuristic for strain names. Catches "Blue Dream", "OG Kush",
@@ -73,6 +74,14 @@ class LineageClaim:
     # parent display-name → female|male|parent. Only filled when the
     # excerpt states the role explicitly; never inferred from order.
     parent_roles: Dict[str, str] = field(default_factory=dict)
+    # System One advisory annotations (see decision_engine.py). These are
+    # ordering/shading signals only: they never gate a KB write and never
+    # influence claim_tier()/recompute(). A grade is a hint, not a truth.
+    signal_score: Optional[float] = None
+    signal_grade: Optional[str] = None
+    relation_class: Optional[str] = None
+    echo_flag: Optional[bool] = None
+    decision_model: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -88,6 +97,11 @@ class LineageClaim:
             "extra_parents": self.extra_parents,
             "tier": self.tier,
             "parent_roles": self.parent_roles,
+            "signal_score": self.signal_score,
+            "signal_grade": self.signal_grade,
+            "relation_class": self.relation_class,
+            "echo_flag": self.echo_flag,
+            "decision_model": self.decision_model,
         }
 
 
@@ -100,23 +114,81 @@ def _normalize_name(name: str) -> str:
     return n
 
 
-def _looks_like_name(token: str) -> bool:
-    """Reject tokens that are obviously not strain names."""
-    if not token or len(token) < 3:
-        return False
-    # Only reject explicit connectors and verbs — landrace descriptors
-    # like "Brazilian Sativa" or "South Indian Indica" ARE valid strain
-    # names in Wikipedia infoboxes.
-    blacklist = {
-        "the", "this", "that", "with", "from", "and", "for", "are", "was",
-        "has", "had", "have", "been", "they", "their", "its", "into",
-        "such", "some", "any", "all", "most", "more", "less", "very",
-        "cross", "bred", "strain",
+def _name_tokens(token: str) -> List[str]:
+    """Split a candidate name into lowercase alphanumeric tokens (# kept,
+    so cut/pheno numbers like '#5' survive as tokens)."""
+    return re.findall(r"[a-z0-9#]+", (token or "").lower())
+
+
+# Shop/title decoration a cultivar name can pick up on a product page
+# ("Purest Indica Regular Seeds"). Stripped only from the trailing end when
+# comparing a candidate against the subject: "Auto Blueberry" keeps its
+# leading 'auto' (it is part of the cultivar's identity), while a trailing
+# "Regular Seeds" is a shop suffix, not a name.
+_SHOP_MODIFIERS = frozenset(
+    {"regular", "feminized", "fem", "autoflower", "auto", "seed", "seeds", "cut", "clone"}
+)
+
+# Prose tokens that are never part of a cultivar name. A "parent" holding
+# one of these is the page's copy talking ("Genetics: History and
+# Origins"), not a strain. Real cultivar words (sativa, indica, kush, haze,
+# lemon, skunk, lights, …) are deliberately absent.
+_PROSE_NAME_TOKENS = frozenset(
+    {
+        "history", "origins", "origin", "guide", "review", "effects",
+        "flavors", "aroma", "terpenes", "genetics", "lineage", "overview",
+        "profile", "summary", "seeds", "seed", "regular", "feminized",
+        "autoflower",
     }
-    tl = token.lower().split()
-    if any(w in blacklist for w in tl):
+)
+
+
+def _looks_like_name(token: str) -> bool:
+    """Reject tokens that are obviously not strain names.
+
+    Structural (>= 3 chars) plus a page-heading prose blacklist
+    ("History", "Origins", "Guide", …). Generic lineage-sentence
+    vocabulary ("cross", "together", …) stays ``is_junk_parent_name``'s
+    job, applied by the caller. Landrace descriptors like "Brazilian
+    Sativa" or "South Indian Indica" ARE valid strain names in Wikipedia
+    infoboxes, so they must survive.
+    """
+    if not token or len(token.strip()) < 3:
         return False
-    return True
+    words = _name_tokens(token)
+    if not words:
+        return False
+    return not any(w in _PROSE_NAME_TOKENS for w in words)
+
+
+def _subject_key(name: str) -> str:
+    """Comparison key that folds shop decoration and plural drift so
+    'Northern Light', 'Northern Lights', and 'Purest Indica Regular Seeds'
+    collide with the subject they decorate."""
+    tokens = _name_tokens(canonical_strain_name(name or ""))
+    while tokens and tokens[-1] in _SHOP_MODIFIERS:
+        tokens.pop()
+    folded: List[str] = []
+    for t in tokens:
+        # Trailing plural 's' (len >= 4, never 'ss'): 'lights' → 'light'.
+        if len(t) >= 4 and t.endswith("s") and not t.endswith("ss"):
+            t = t[:-1]
+        folded.append(t)
+    return " ".join(folded)
+
+
+def _matches_subject_name(candidate: str, child_hint: str) -> bool:
+    """True when ``candidate`` names the SAME cultivar as the subject.
+
+    A pattern like ``Northern Light x Lavender`` on a Northern Lights page
+    describes a cross the subject is a parent of (a DESCENDANT cross), not
+    the subject's own parents. Exact alias folding catches most of these;
+    this also folds shop suffixes and plural drift that alias folding
+    misses.
+    """
+    left = _subject_key(candidate)
+    right = _subject_key(child_hint)
+    return bool(left) and left == right
 
 
 def infer_parent_role(parent: str, text: str) -> Optional[str]:
@@ -159,6 +231,18 @@ def _roles_for_parents(parents: List[str], text: str) -> Dict[str, str]:
         if role:
             out[p] = role
     return out
+
+
+def _strain_key(name: str) -> str:
+    """Alias-folded comparison key: 'GSC' and 'Girl Scout Cookies' collide
+    once ``canonical_strain_name`` has run, and punctuation/case never
+    matter."""
+    return canonical_strain_name(name or "").lower().replace("-", " ").strip()
+
+
+def _same_strain(a: str, b: str) -> bool:
+    ka, kb = _strain_key(a), _strain_key(b)
+    return bool(ka) and ka == kb
 
 
 def _clean_name(name: str) -> str:
@@ -224,14 +308,26 @@ def extract_lineage(
             parent_a = _clean_name(parent_a)
             parent_b = _clean_name(parent_b)
 
+            # Hygiene: the sentence talking is not lineage. A "parent" that
+            # is prose ("cross", "genetics", "together", …) is dropped
+            # outright, and a pattern whose side is really the child itself
+            # describes a DESCENDANT cross, not the child's own parents.
+            if is_junk_parent_name(parent_a) or is_junk_parent_name(parent_b):
+                continue
             if not (_looks_like_name(parent_a) and _looks_like_name(parent_b)):
                 continue
-            if parent_a.lower() == parent_b.lower():
+            if _same_strain(parent_a, parent_b):
                 continue
-            # Don't claim a strain is its own parent
-            if child_hint and parent_a.lower() == child_hint.lower():
-                continue
-            if child_hint and parent_b.lower() == child_hint.lower():
+            # Don't claim a strain is its own parent — compare through the
+            # alias fold so 'GSC' is recognised as 'Girl Scout Cookies', and
+            # through shop-modifier/plural folding so a product title
+            # ("Purest Indica Regular Seeds") is recognised as the subject.
+            if child_hint and (
+                _same_strain(parent_a, child_hint)
+                or _same_strain(parent_b, child_hint)
+                or _matches_subject_name(parent_a, child_hint)
+                or _matches_subject_name(parent_b, child_hint)
+            ):
                 continue
 
             key = (parent_a.lower(), parent_b.lower())
