@@ -13,6 +13,52 @@ export type TrustTier =
   | "CONTRADICTED";
 
 // ---------------------------------------------------------------------------
+// Source kinds — how a source was observed (mirrors the backend's
+// page_fetcher.classify_source_kind). Provenance only: a kind never implies a
+// trust tier, and nothing here is fabricated when the field is absent.
+// ---------------------------------------------------------------------------
+
+export type SourceKind =
+  | "forum_archive"
+  | "forum_thread"
+  | "lineage_db"
+  | "archive_text"
+  | "wiki"
+  | "web"
+  | "synthesized";
+
+const SOURCE_KIND_LABELS: Record<SourceKind, string> = {
+  forum_archive: "Archived Forum",
+  forum_thread: "Forum Thread",
+  lineage_db: "Lineage DB",
+  archive_text: "Internet Archive",
+  wiki: "Wikipedia",
+  synthesized: "AI Synthesis",
+  web: "Web",
+};
+
+/** Reader-facing label for a source kind; null for absent/unknown kinds so
+ * callers can omit the chip entirely rather than invent a category. */
+export function getSourceKindLabel(kind?: string | null): string | null {
+  if (!kind) return null;
+  return SOURCE_KIND_LABELS[kind as SourceKind] ?? null;
+}
+
+const PRIMARY_HISTORY_KINDS = new Set<SourceKind>([
+  "forum_archive",
+  "forum_thread",
+  "lineage_db",
+  "archive_text",
+]);
+
+/** True for the source kinds a historian treats as primary evidence:
+ * forums (live or archived), dedicated lineage databases, and archived
+ * texts. Generic web pages, wikis, and AI synthesis are not. */
+export function isPrimaryHistorySource(kind?: string | null): boolean {
+  return !!kind && PRIMARY_HISTORY_KINDS.has(kind as SourceKind);
+}
+
+// ---------------------------------------------------------------------------
 // Neighborhood response (GET /api/v1/graph/strains/{slug}/neighborhood)
 // ---------------------------------------------------------------------------
 
@@ -41,6 +87,15 @@ export interface NeighborhoodNode {
     relation?: string;
     image_url?: string;
     summary?: string;
+    // Source provenance (Phase B): how the claim's source was classified and
+    // any author/publish metadata the source page itself exposed. All null
+    // when unobserved — never synthesized here.
+    source_kind?: SourceKind | string | null;
+    author_handle?: string | null;
+    published_at?: string | null;
+    // Archived copy of the source URL; null means exactly "no capture on
+    // record", never "we didn't check".
+    wayback_url?: string | null;
     // Provenance of a mined summary (verbatim lead of one source snippet).
     // Null for LLM/human-written text — attribution exists only when the
     // words were mined from raw evidence.
@@ -140,6 +195,10 @@ export interface EvidenceObservation {
   /** Captured Wayback copy of the source, when archive.org had one.
    * Absent/NULL means exactly "no capture on record". */
   waybackUrl?: string | null;
+  /** Source provenance (Phase B) — absent/null when unobserved. */
+  sourceKind?: SourceKind | string | null;
+  authorHandle?: string | null;
+  publishedAt?: string | null;
 }
 
 /** The edge aggregate plus EVERY non-quarantined observation for a parent. */
@@ -365,12 +424,89 @@ export function nodeKindLabel(node: { type: string }): string {
  * Hostname of a source URL for domain chips (e.g. `seedfinder.de`).
  * Mirrors the backend's `_domain()`: lowercase, www-stripped, URL itself
  * as fallback when parsing fails.
+ *
+ * Archive wrappers unwrap to the ORIGINAL page's host (matching
+ * `backend/src/graph/agreement.py`): `web.archive.org/web/2011/…/overgrow.com`
+ * shows `overgrow.com`, so an archived forum is identified by the forum it
+ * captured, not by the archive that holds it.
  */
-export function sourceDomain(url: string): string {
+const WAYBACK_URL_RE =
+  /^https?:\/\/web\.archive\.org\/web\/(\d{4,14})(?:[a-z_]{0,6})?\/(.+)$/i;
+
+// Hash-style archive mirrors (archive.ph/<hash>) carry no recoverable original
+// URL, so they stay as-is — same as the backend. Only a mirror that embeds a
+// real `http(s)://` URL in its path unwraps.
+const ARCHIVE_MIRROR_HOSTS = new Set([
+  "archive.ph",
+  "archive.is",
+  "archive.today",
+  "archive.md",
+  "archive.vn",
+  "archive.fo",
+  "archive.li",
+]);
+
+/** Strict HTTP(S) guard for external links: only ever lets a real web URL
+ * become an `<a href>`. Anything else (`tavily://…`, `javascript:`, `data:`, a
+ * relative path) must be rendered as plain text. Fail-closed by design. */
+export function isSafeHttpUrl(url?: string | null): url is string {
+  if (!url) return false;
   try {
-    const host = new URL(url).hostname.toLowerCase();
-    return host.startsWith("www.") ? host.slice(4) : host;
+    const protocol = new URL(url).protocol;
+    return protocol === "http:" || protocol === "https:";
   } catch {
-    return url;
+    return false;
   }
+}
+
+/** Unwrap exactly ONE archive wrapper (Wayback or a mirror that embeds a real
+ * URL), or return the input unchanged. */
+export function unwrapArchiveOnce(url: string): string {
+  const raw = (url || "").trim();
+  const wayback = WAYBACK_URL_RE.exec(raw);
+  if (wayback) {
+    const inner = wayback[2].trim();
+    return /^[a-z][a-z0-9+.\-]*:\/\//i.test(inner) ? inner : `http://${inner}`;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (ARCHIVE_MIRROR_HOSTS.has(parsed.hostname.toLowerCase())) {
+      const embedded = /https?:\/\//i.exec(parsed.pathname);
+      if (embedded) return parsed.pathname.slice(embedded.index);
+    }
+  } catch {
+    // Not a parseable URL — fall through and return the input unchanged.
+  }
+  return raw;
+}
+
+/** Unwrap nested archive wrappers (a Wayback capture of an archive mirror of a
+ * forum, etc.), bounded to `maxDepth` hops so a pathological URL cannot ping
+ * around forever. Mirrors `backend/src/graph/agreement.py`. */
+export function unwrapArchiveUrl(url: string, maxDepth = 5): string {
+  let current = (url || "").trim();
+  for (let hop = 0; hop < maxDepth; hop += 1) {
+    const next = unwrapArchiveOnce(current);
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+export function sourceDomain(url: string): string {
+  const raw = (url || "").trim();
+  const hostnameOf = (candidate: string): string | null => {
+    try {
+      const host = new URL(candidate).hostname.toLowerCase();
+      return host.startsWith("www.") ? host.slice(4) : host;
+    } catch {
+      return null;
+    }
+  };
+  const unwrapped = unwrapArchiveUrl(raw);
+  // Still wrapped after the hop budget means we cannot say which page this
+  // really captured. Fail closed to "" rather than let it masquerade as
+  // web.archive.org / archive.org.
+  if (unwrapArchiveOnce(unwrapped) !== unwrapped) return "";
+  return hostnameOf(unwrapped) ?? hostnameOf(raw) ?? raw;
 }
