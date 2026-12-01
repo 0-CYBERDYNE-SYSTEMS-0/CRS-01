@@ -77,6 +77,12 @@ class ProviderResult:
     source: str
     score: Optional[float] = None
     image_url: Optional[str] = None
+    # Provenance surfaced by the archive providers and the page fetcher.
+    source_kind: Optional[str] = None
+    author_handle: Optional[str] = None
+    published_at: Optional[str] = None
+    wayback_url: Optional[str] = None
+    archived_at: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -86,6 +92,11 @@ class ProviderResult:
             "source": self.source,
             "score": self.score,
             "image_url": self.image_url,
+            "source_kind": self.source_kind,
+            "author_handle": self.author_handle,
+            "published_at": self.published_at,
+            "wayback_url": self.wayback_url,
+            "archived_at": self.archived_at,
         }
 
 
@@ -113,6 +124,11 @@ def _results_from_payload(
                 source=d.get("source") or default_source,
                 score=d.get("score"),
                 image_url=d.get("image_url"),
+                source_kind=d.get("source_kind"),
+                author_handle=d.get("author_handle"),
+                published_at=d.get("published_at"),
+                wayback_url=d.get("wayback_url"),
+                archived_at=d.get("archived_at"),
             )
         )
     return out
@@ -763,3 +779,28 @@ def get_research_providers() -> List[ResearchProvider]:
     providers.append(DuckDuckGoProvider())  # free, no key
     providers.append(WikipediaProvider())   # always-on fallback
     return providers
+
+
+def get_archive_providers() -> List[ResearchProvider]:
+    """Return the archive-discovery providers that are switched on.
+
+    ``wayback-cdx`` (defunct-forum CDX sweeps) and ``internet-archive``
+    (texts/web collection search) both default ON in production but are
+    disabled by the test suite so offline runs make no network calls.
+    Imported lazily to avoid a providers ↔ archive_providers import cycle.
+    """
+    providers: List[ResearchProvider] = []
+    if _env_enabled("CRS_WAYBACK_CDX_ENABLED", True):
+        from .archive_providers import WaybackCDXProvider
+        providers.append(WaybackCDXProvider())
+    if _env_enabled("CRS_INTERNET_ARCHIVE_ENABLED", True):
+        from .archive_providers import InternetArchiveProvider
+        providers.append(InternetArchiveProvider())
+    return providers
+
+
+def _env_enabled(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")

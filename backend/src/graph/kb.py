@@ -57,6 +57,7 @@ from .agreement import (
     independent_domains,
     is_synthesized_url,
     parent_sets_conflict,
+    parse_wayback_url,
 )
 
 # ---------------------------------------------------------------------------
@@ -130,7 +131,10 @@ CREATE TABLE IF NOT EXISTS sources (
     engine      TEXT,
     fetched_at  INTEGER NOT NULL,
     wayback_url TEXT,
-    archived_at INTEGER
+    archived_at INTEGER,
+    source_kind TEXT,
+    author_handle TEXT,
+    published_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS lineage_sources (
@@ -255,6 +259,9 @@ def connect() -> sqlite3.Connection:
         (
             ("wayback_url", "TEXT"),
             ("archived_at", "INTEGER"),
+            ("source_kind", "TEXT"),
+            ("author_handle", "TEXT"),
+            ("published_at", "TEXT"),
         ),
     )
     _ensure_columns(
@@ -485,20 +492,71 @@ def upsert_strain(
     return slug
 
 
+def _classify_source_kind(url: str, engine: str = "") -> Optional[str]:
+    """Best-effort source-kind classification for a sources row.
+
+    Imported lazily so the graph layer does not hard-depend on the research
+    package at import time; a failure degrades to NULL (unknown), never an
+    error on the write path.
+    """
+    try:
+        from ..ingestion.research.page_fetcher import classify_source_kind
+        return classify_source_kind(url, engine)
+    except Exception:  # noqa: BLE001 - classification is best-effort
+        return None
+
+
 def upsert_source(
-    conn: sqlite3.Connection, url: str, title: str = "", engine: str = ""
+    conn: sqlite3.Connection,
+    url: str,
+    title: str = "",
+    engine: str = "",
+    source_kind: str = "",
+    author_handle: str = "",
+    published_at: str = "",
+    wayback_url: str = "",
+    archived_at: Optional[int] = None,
 ) -> None:
+    """Record/reuse a source row, fill-only-if-null per provenance column.
+
+    ``source_kind`` is derived when the caller did not observe it, and a
+    Wayback wrapper URL records its own capture (``wayback_url`` +
+    ``archived_at``) so archived evidence is self-describing. Existing
+    non-null values are never overwritten.
+    """
     if not url:
         return
+    norm_url = (url or "").strip()
+    if not norm_url:
+        return
+    resolved_kind = source_kind or _classify_source_kind(norm_url, engine) or ""
+    resolved_wayback = wayback_url or ""
+    resolved_archived = archived_at
+    if not resolved_wayback:
+        parsed = parse_wayback_url(norm_url)
+        if parsed is not None:
+            resolved_wayback = parsed[1]
+            if resolved_archived is None:
+                resolved_archived = parsed[2]
     conn.execute(
         """
-        INSERT INTO sources (url, title, engine, fetched_at)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO sources (url, title, engine, fetched_at, source_kind,
+                             author_handle, published_at, wayback_url, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(url) DO UPDATE SET
             title = COALESCE(NULLIF(excluded.title, ''), sources.title),
-            engine = COALESCE(NULLIF(excluded.engine, ''), sources.engine)
+            engine = COALESCE(NULLIF(excluded.engine, ''), sources.engine),
+            source_kind = COALESCE(sources.source_kind, excluded.source_kind),
+            author_handle = COALESCE(sources.author_handle, excluded.author_handle),
+            published_at = COALESCE(sources.published_at, excluded.published_at),
+            wayback_url = COALESCE(sources.wayback_url, excluded.wayback_url),
+            archived_at = COALESCE(sources.archived_at, excluded.archived_at)
         """,
-        (url, title or "", engine or "", _now()),
+        (
+            norm_url, title or "", engine or "", _now(),
+            resolved_kind or None, author_handle or None, published_at or None,
+            resolved_wayback or None, resolved_archived,
+        ),
     )
 
 
@@ -520,13 +578,17 @@ def set_source_archive(
         conn.execute(
             """
             INSERT INTO sources (url, title, engine, fetched_at,
-                                 wayback_url, archived_at)
-            VALUES (?, '', '', ?, ?, ?)
+                                 wayback_url, archived_at, source_kind)
+            VALUES (?, '', '', ?, ?, ?, ?)
             ON CONFLICT(url) DO UPDATE SET
                 wayback_url = excluded.wayback_url,
-                archived_at = excluded.archived_at
+                archived_at = excluded.archived_at,
+                source_kind = COALESCE(sources.source_kind, excluded.source_kind)
             """,
-            (norm_url, _now(), wayback_url or None, archived_at),
+            (
+                norm_url, _now(), wayback_url or None, archived_at,
+                _classify_source_kind(norm_url, "archive"),
+            ),
         )
         row = conn.execute(
             "SELECT url, title, engine, fetched_at, wayback_url, archived_at "
@@ -1190,7 +1252,17 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
 
     with connect() as conn:
         for s in run.get("sources_visited") or []:
-            upsert_source(conn, s.get("url", ""), s.get("title", ""), s.get("engine", ""))
+            upsert_source(
+                conn,
+                s.get("url", ""),
+                s.get("title", ""),
+                s.get("engine", ""),
+                source_kind=s.get("source_kind", "") or "",
+                author_handle=s.get("author_handle", "") or "",
+                published_at=s.get("published_at", "") or "",
+                wayback_url=s.get("wayback_url", "") or "",
+                archived_at=s.get("archived_at"),
+            )
 
         seen_strains: Set[str] = set()
         # (child, parent, url) observations written by THIS merge whose
@@ -1477,6 +1549,11 @@ def _claim_node(row: sqlite3.Row) -> Dict[str, Any]:
             # Archived copy of the source, when one was captured (LEFT-JOIN
             # from sources; NULL means exactly "no capture on record").
             "wayback_url": row["wayback_url"] if "wayback_url" in row.keys() else None,
+            # Provenance when observable: how the source was classified and
+            # any author/publish metadata the page itself exposed.
+            "source_kind": row["source_kind"] if "source_kind" in row.keys() else None,
+            "author_handle": row["author_handle"] if "author_handle" in row.keys() else None,
+            "published_at": row["published_at"] if "published_at" in row.keys() else None,
             "origin": "researched",
             "relation": "claim",
         },
@@ -1634,7 +1711,9 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
         consulted_sources: Set[str] = set()
         if depth > 0:
             subject_claims = conn.execute(
-                "SELECT c.*, s.wayback_url AS wayback_url, s.title AS source_title "
+                "SELECT c.*, s.wayback_url AS wayback_url, s.title AS source_title, "
+                "s.source_kind AS source_kind, s.author_handle AS author_handle, "
+                "s.published_at AS published_at "
                 "FROM claims c LEFT JOIN sources s ON s.url = c.source_url "
                 "WHERE c.child_slug=? AND NOT c.quarantined "
                 "ORDER BY c.created_at DESC LIMIT 24",
@@ -1646,7 +1725,9 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                 others = list(visited - {norm})
                 if others:
                     claim_rows += conn.execute(
-                        f"SELECT c.*, s.wayback_url AS wayback_url, s.title AS source_title "
+                        f"SELECT c.*, s.wayback_url AS wayback_url, s.title AS source_title, "
+                        f"s.source_kind AS source_kind, s.author_handle AS author_handle, "
+                        f"s.published_at AS published_at "
                         f"FROM claims c LEFT JOIN sources s ON s.url = c.source_url "
                         f"WHERE c.child_slug IN ({','.join('?' * len(others))}) "
                         "AND NOT c.quarantined "
@@ -1749,7 +1830,8 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
         placeholders = ",".join("?" * len(child_spellings))
         obs = conn.execute(
             "SELECT ls.parent_slug, ls.source_url, ls.source_title, ls.engine, "
-            "ls.confidence, ls.excerpt, ls.observed_at, ls.role, s.wayback_url "
+            "ls.confidence, ls.excerpt, ls.observed_at, ls.role, s.wayback_url, "
+            "s.source_kind, s.author_handle, s.published_at "
             "FROM lineage_sources ls "
             "LEFT JOIN sources s ON s.url = ls.source_url "
             f"WHERE ls.child_slug IN ({placeholders}) AND NOT ls.quarantined "
@@ -1781,6 +1863,9 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
             # Archived copy when archive.org had one — NULL means exactly
             # "no capture on record", never "we didn't check".
             "wayback_url": o["wayback_url"],
+            "source_kind": o["source_kind"],
+            "author_handle": o["author_handle"],
+            "published_at": o["published_at"],
         })
 
     edges_out: List[Dict[str, Any]] = []
@@ -2497,7 +2582,8 @@ def list_sources(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
     with connect() as conn:
         total = conn.execute("SELECT COUNT(*) AS c FROM sources").fetchone()["c"]
         rows = conn.execute(
-            "SELECT url, title, engine, fetched_at, wayback_url, archived_at "
+            "SELECT url, title, engine, fetched_at, wayback_url, archived_at, "
+            "source_kind, author_handle, published_at "
             "FROM sources ORDER BY fetched_at DESC, url ASC LIMIT ? OFFSET ?",
             (limit, offset),
         ).fetchall()
@@ -2513,6 +2599,9 @@ def list_sources(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
                 "fetched_at": r["fetched_at"],
                 "wayback_url": r["wayback_url"],
                 "archived_at": r["archived_at"],
+                "source_kind": r["source_kind"],
+                "author_handle": r["author_handle"],
+                "published_at": r["published_at"],
             }
             for r in rows
         ],
