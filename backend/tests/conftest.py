@@ -54,7 +54,9 @@ def scratch_stores(tmp_path, monkeypatch):
         ):
             monkeypatch.delenv(_var, raising=False)
     from src.ingestion.research import orchestrator as research_orchestrator
+    from src.ingestion.research import providers as research_providers
 
+    research_providers._searxng_block_until.clear()
     ledger = tmp_path / "ingest_ledger.jsonl"
     monkeypatch.setattr(research_orchestrator, "LEDGER_PATH", ledger)
 

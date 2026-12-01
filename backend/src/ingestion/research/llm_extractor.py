@@ -414,12 +414,22 @@ def extract_with_llm(
     # to enforce JSON output (plus the markdown-fence tolerance in _parse_response).
     if not is_pplx:
         request_body["response_format"] = {"type": "json_object"}
+    # Reasoning-mandatory Liquid LFM models on OpenRouter need low effort +
+    # enough output budget so reasoning tokens do not starve the JSON body.
+    if model.lower().startswith("liquid/lfm"):
+        request_body["reasoning"] = {"effort": "low"}
+        request_body["max_tokens"] = 1400
+
+    headers: Dict[str, str] = {"Authorization": f"Bearer {api_key}"}
+    if "openrouter.ai" in base_url.lower():
+        headers["HTTP-Referer"] = "http://localhost:3000"
+        headers["X-Title"] = "CRS-01"
 
     try:
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(
                 f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers=headers,
                 json=request_body,
             )
             if resp.status_code != 200:

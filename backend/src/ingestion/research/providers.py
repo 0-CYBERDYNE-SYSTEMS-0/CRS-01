@@ -312,6 +312,17 @@ class TavilyProvider:
 # SearXNG — self-hosted metasearch (JSON API, no key required)
 # ---------------------------------------------------------------------------
 
+# Transient circuit breaker for SearXNG (keyed by normalized base URL) so an
+# unreachable self-hosted/Tailscale instance fails fast after one timeout
+# instead of adding N × SEARXNG_TIMEOUT seconds to a recursive run.
+_SEARXNG_TRANSIENT_COOLDOWN_S = 60
+_searxng_block_until: Dict[str, float] = {}
+
+
+def _searxng_is_disabled(norm_url: str) -> bool:
+    return time.monotonic() < _searxng_block_until.get(norm_url, 0.0)
+
+
 class SearXNGProvider:
     name = "searxng"
 
@@ -376,6 +387,9 @@ class SearXNGProvider:
         return headers
 
     def _fetch(self, query: str, limit: int) -> List[ProviderResult]:
+        norm = self._normalized_base_url()
+        if _searxng_is_disabled(norm):
+            return []
         params: Dict[str, Any] = {
             "q": query,
             "format": "json",
@@ -389,10 +403,17 @@ class SearXNGProvider:
             ) as client:
                 resp = client.get(f"{self.base_url}/search", params=params)
                 if resp.status_code != 200:
+                    if resp.status_code >= 500:
+                        _searxng_block_until[norm] = (
+                            time.monotonic() + _SEARXNG_TRANSIENT_COOLDOWN_S
+                        )
                     logger.warning("SearXNG returned HTTP %s", resp.status_code)
                     return []
                 data = resp.json()
         except Exception as e:
+            _searxng_block_until[norm] = (
+                time.monotonic() + _SEARXNG_TRANSIENT_COOLDOWN_S
+            )
             logger.warning("SearXNG network error: %s", e)
             return []
 
