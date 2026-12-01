@@ -38,30 +38,65 @@ export async function fetchHealth(): Promise<HealthStatus> {
 // Neighborhood — k-hop subgraph around a strain, the primary tester view
 // ---------------------------------------------------------------------------
 
+export interface NeighborhoodSuggestion {
+  slug: string;
+  name: string;
+  confidence: number;
+}
+
+/** Error thrown by `fetchNeighborhood`.
+ *
+ * `status` is the HTTP status the backend answered with — or `undefined` when
+ * the request never reached it (offline, DNS/TLS failure, timeout). Callers
+ * MUST branch on `status === 404` vs everything else: a 404 means "not in the
+ * KB yet", while a 5xx or an unreachable backend must never be rendered as a
+ * missing strain. */
+export interface NeighborhoodFetchError extends Error {
+  status?: number;
+  suggestions?: NeighborhoodSuggestion[];
+}
+
 export async function fetchNeighborhood(
   slug: string,
   depth: number = 2
 ): Promise<NeighborhoodResponse> {
-  const res = await fetch(
-    `${API_BASE}/graph/strains/${encodeURIComponent(slug)}/neighborhood?depth=${depth}`,
-    { cache: "no-store" }
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `${API_BASE}/graph/strains/${encodeURIComponent(slug)}/neighborhood?depth=${depth}`,
+      { cache: "no-store" }
+    );
+  } catch (cause: unknown) {
+    // No HTTP response at all: the backend is offline, restarting, or the
+    // network/proxy is down. status stays undefined so callers cannot mistake
+    // this for a 404.
+    const detail = cause instanceof Error && cause.message ? ` (${cause.message})` : "";
+    const err: NeighborhoodFetchError = new Error(
+      `Could not reach the CRS-01 backend${detail}`
+    );
+    err.status = undefined;
+    throw err;
+  }
   if (!res.ok) {
     if (res.status === 404) {
-      let suggestions: Array<{ slug: string; name: string; confidence: number }> = [];
+      let suggestions: NeighborhoodSuggestion[] = [];
       try {
         const body = await res.json();
         if (typeof body.detail === "object" && Array.isArray(body.detail.suggestions)) {
           suggestions = body.detail.suggestions;
         }
       } catch { /* ignore parse errors */ }
-      const err: Error & { suggestions?: typeof suggestions } = new Error(
-        `Strain '${slug}' not found`
-      );
+      const err: NeighborhoodFetchError = new Error(`Strain '${slug}' not found`);
+      err.status = 404;
       err.suggestions = suggestions;
       throw err;
     }
-    throw new Error(`Neighborhood fetch failed: ${res.status}`);
+    // 5xx / 4xx other than 404 — a backend problem, not a missing strain.
+    const err: NeighborhoodFetchError = new Error(
+      `The CRS-01 backend returned an error (HTTP ${res.status}).`
+    );
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
