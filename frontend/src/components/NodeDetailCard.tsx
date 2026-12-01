@@ -6,8 +6,11 @@ import { fetchEdgeEvidence } from "@/lib/api-client";
 import { relativeTime } from "@/lib/time";
 import {
   TRUST_TIER_META,
+  getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
+  isPrimaryHistorySource,
+  isSafeHttpUrl,
   nodeKindLabel,
   sourceDomain,
   type TrustTier,
@@ -186,20 +189,33 @@ export default function NodeDetailCard({
               const domain = sourceDomain(u);
               return (
                 <div key={u} className="mb-1.5 flex items-start justify-between gap-2">
-                  <a
-                    href={u}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    style={{
-                      flex: 1,
-                      fontSize: 10.5,
-                      color: ACCENT,
-                      textDecoration: "underline",
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    {u}
-                  </a>
+                  {isSafeHttpUrl(u) ? (
+                    <a
+                      href={u}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{
+                        flex: 1,
+                        fontSize: 10.5,
+                        color: ACCENT,
+                        textDecoration: "underline",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      {u}
+                    </a>
+                  ) : (
+                    <span
+                      style={{
+                        flex: 1,
+                        fontSize: 10.5,
+                        color: TEXT_MUTED,
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      {u}
+                    </span>
+                  )}
                   {domain && (
                     <span
                       className="shrink-0 rounded border px-1.5 py-0.5 text-[8px] tracking-[0.04em]"
@@ -228,23 +244,36 @@ export default function NodeDetailCard({
             )}
           </div>
         )}
-        {sourceUrl && (
-          <a
-            href={sourceUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              display: "block",
-              fontSize: 10.5,
-              color: ACCENT,
-              textDecoration: "underline",
-              wordBreak: "break-all",
-              marginBottom: 12,
-            }}
-          >
-            {sourceUrl}
-          </a>
-        )}
+        {sourceUrl &&
+          (isSafeHttpUrl(sourceUrl) ? (
+            <a
+              href={sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{
+                display: "block",
+                fontSize: 10.5,
+                color: ACCENT,
+                textDecoration: "underline",
+                wordBreak: "break-all",
+                marginBottom: 12,
+              }}
+            >
+              {sourceUrl}
+            </a>
+          ) : (
+            <span
+              style={{
+                display: "block",
+                fontSize: 10.5,
+                color: TEXT_MUTED,
+                wordBreak: "break-all",
+                marginBottom: 12,
+              }}
+            >
+              {sourceUrl}
+            </span>
+          ))}
 
         {/* Evidence drill-down — for strain satellites with a lineage
             relation to the subject: the raw observations behind THIS edge. */}
@@ -487,7 +516,10 @@ function EvidenceExpander({
                 </div>
               ) : (
                 <div className="flex flex-col gap-2.5">
-                  {observations.map((o, i) => (
+                  {observations.map((o, i) => {
+                    const kindLabel = getSourceKindLabel(o.sourceKind);
+                    const primaryHistory = isPrimaryHistorySource(o.sourceKind);
+                    return (
                     <div
                       key={`${o.sourceUrl}-${o.observedAt}-${i}`}
                       className="border-t pt-2 first:border-t-0 first:pt-0"
@@ -502,26 +534,51 @@ function EvidenceExpander({
                       <div className="text-[10px]" style={{ color: TEXT_PRIMARY }}>
                         {o.sourceTitle || sourceDomain(o.sourceUrl) || "Untitled source"}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[9.5px]" style={{ color: TEXT_FAINT }}>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[9.5px]" style={{ color: TEXT_FAINT }}>
                         <span>
                           {o.engine || "unknown engine"} · {relativeTime(o.observedAt)}
                         </span>
                         <span className="tabular-nums">
                           {Math.round((o.confidence ?? 0) * 100)}% confidence
                         </span>
+                        {kindLabel && (
+                          <span
+                            className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                            style={{
+                              color: primaryHistory ? TEXT_PRIMARY : TEXT_MUTED,
+                              borderColor: BORDER,
+                            }}
+                            title="How this source was classified"
+                          >
+                            {kindLabel}
+                          </span>
+                        )}
+                        {(o.authorHandle || o.publishedAt) && (
+                          <span>
+                            {o.authorHandle ? `by ${o.authorHandle}` : ""}
+                            {o.authorHandle && o.publishedAt ? " · " : ""}
+                            {o.publishedAt ?? ""}
+                          </span>
+                        )}
                       </div>
                       {o.sourceUrl && (
                         <div className="mt-1 flex flex-wrap items-center gap-x-3">
-                          <a
-                            href={o.sourceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="break-all underline underline-offset-2"
-                            style={{ color: ACCENT, fontSize: 9.5 }}
-                          >
-                            {o.sourceUrl}
-                          </a>
-                          {o.waybackUrl && (
+                          {isSafeHttpUrl(o.sourceUrl) ? (
+                            <a
+                              href={o.sourceUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="break-all underline underline-offset-2"
+                              style={{ color: ACCENT, fontSize: 9.5 }}
+                            >
+                              {o.sourceUrl}
+                            </a>
+                          ) : (
+                            <span className="break-all" style={{ color: TEXT_MUTED, fontSize: 9.5 }}>
+                              {o.sourceUrl}
+                            </span>
+                          )}
+                          {isSafeHttpUrl(o.waybackUrl) && o.waybackUrl !== o.sourceUrl && (
                             <a
                               href={o.waybackUrl}
                               target="_blank"
@@ -536,7 +593,8 @@ function EvidenceExpander({
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </>

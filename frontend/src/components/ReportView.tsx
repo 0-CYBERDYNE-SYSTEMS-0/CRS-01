@@ -7,8 +7,11 @@ import { formatDate, relativeTime } from "@/lib/time";
 import {
   CURATABLE_TIERS,
   TRUST_TIER_META,
+  getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
+  isPrimaryHistorySource,
+  isSafeHttpUrl,
   sourceDomain,
   type TrustTier,
   type NeighborhoodResponse,
@@ -370,10 +373,6 @@ function trimExcerpt(text: unknown, max = 220): string {
   return `${(sp > 0 ? cut.slice(0, sp) : cut).replace(/[,;:.\s]+$/, "")}…`;
 }
 
-function isHttpSource(url: string): boolean {
-  return /^https?:\/\//i.test(url);
-}
-
 /** True when a parent token is a generic phrase rather than a strain name.
  * Strain names arrive capitalized from extraction (even landraces like
  * "Brazilian Sativa"); an all-lowercase multi-word token is a description
@@ -397,6 +396,16 @@ function providerLabel(url: string): string | null {
 
 // ── Provenance cards — one per distinct assertion group ──────────────
 
+/** One distinct source behind a card, carrying that source's OWN provenance. */
+interface ProvenanceSource {
+  url: string;
+  title: string;
+  waybackUrl: string;
+  sourceKind: string | null;
+  authorHandle: string | null;
+  publishedAt: string | null;
+}
+
 interface ProvenanceCard {
   key: string;
   type: string;
@@ -405,48 +414,110 @@ interface ProvenanceCard {
   excerpt: string;
   tier?: TrustTier;
   confidence: number;
-  sourceUrls: string[];
-  titles: Record<string, string>;
-  waybackUrl: string;
+  // One row per distinct source URL, in first-seen order.
+  sources: ProvenanceSource[];
 }
 
-function sourceTitles(claims: NeighborhoodNode[]): Record<string, string> {
-  const titles: Record<string, string> = {};
+/** Group the raw claims behind a card into one provenance row per distinct
+ * source URL, so a multi-source assertion never shows one source's kind,
+ * author, or date as if it described the whole group. Fields merge first-wins
+ * across claims sharing a URL; absent stays null and is simply omitted —
+ * never rendered as "Unknown". */
+function cardSources(claims: NeighborhoodNode[]): ProvenanceSource[] {
+  const order: string[] = [];
+  const byUrl = new Map<string, ProvenanceSource>();
   for (const c of claims) {
-    const u = String((c.data.source_url as string) || "");
-    const t = String((c.data.source_title as string) || "").trim();
-    if (u && t && !titles[u]) titles[u] = t;
+    const url = String((c.data.source_url as string) || "").trim();
+    if (!url) continue;
+    let entry = byUrl.get(url);
+    if (!entry) {
+      entry = {
+        url,
+        title: "",
+        waybackUrl: "",
+        sourceKind: null,
+        authorHandle: null,
+        publishedAt: null,
+      };
+      byUrl.set(url, entry);
+      order.push(url);
+    }
+    if (!entry.title) entry.title = String((c.data.source_title as string) || "").trim();
+    if (!entry.sourceKind && c.data.source_kind) entry.sourceKind = String(c.data.source_kind);
+    if (!entry.authorHandle && c.data.author_handle) entry.authorHandle = String(c.data.author_handle);
+    if (!entry.publishedAt && c.data.published_at) entry.publishedAt = String(c.data.published_at);
+    const wayback = String((c.data.wayback_url as string) || "").trim();
+    if (!entry.waybackUrl && wayback && wayback !== url) entry.waybackUrl = wayback;
   }
-  return titles;
-}
-
-function firstWayback(claims: NeighborhoodNode[]): string {
-  for (const c of claims) {
-    const w = String((c.data.wayback_url as string) || "");
-    if (w) return w;
-  }
-  return "";
+  return order.map((u) => byUrl.get(u) as ProvenanceSource);
 }
 
 function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: number }) {
-  const httpSources = card.sourceUrls.filter(isHttpSource);
-  const providerSources = card.sourceUrls.filter((u) => !isHttpSource(u));
+  const httpSources = card.sources.filter((s) => isSafeHttpUrl(s.url));
+  const providerSources = card.sources.filter((s) => !isSafeHttpUrl(s.url));
   const shown = httpSources.slice(0, 3);
   const rest = httpSources.slice(3);
 
-  const renderSourceLink = (u: string) => {
-    const title = card.titles[u];
+  // Each source renders with its OWN kind chip, attribution, and archive copy
+  // — one source's provenance never stands in for the whole group — and only
+  // an HTTP(S) URL ever becomes a link.
+  const renderSource = (s: ProvenanceSource) => {
+    const kindLabel = getSourceKindLabel(s.sourceKind);
+    const primaryHistory = isPrimaryHistorySource(s.sourceKind);
     return (
-      <a
-        key={u}
-        href={u}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-[11.5px] underline underline-offset-2 hover:opacity-80"
-        style={{ color: GOLD_DIM, fontFamily: SANS }}
-      >
-        {title ? `${sourceDomain(u)} — ${trimExcerpt(title, 60)}` : sourceDomain(u)}
-      </a>
+      <div key={s.url} className="flex flex-col gap-0.5">
+        {isSafeHttpUrl(s.url) ? (
+          <a
+            href={s.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="break-all text-[11.5px] underline underline-offset-2 hover:opacity-80"
+            style={{ color: GOLD_DIM, fontFamily: SANS }}
+          >
+            {s.title ? `${sourceDomain(s.url)} — ${trimExcerpt(s.title, 60)}` : sourceDomain(s.url)}
+          </a>
+        ) : (
+          <span className="break-all text-[11.5px]" style={{ color: INK_MUTED, fontFamily: SANS }}>
+            {providerLabel(s.url) ?? s.url}
+          </span>
+        )}
+        {(kindLabel || s.authorHandle || s.publishedAt) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {kindLabel && (
+              <span
+                className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
+                style={{
+                  color: primaryHistory ? INK_SOFT : INK_FAINT,
+                  borderColor: PAPER_EDGE,
+                  fontFamily: SANS,
+                }}
+                title="How this source was classified"
+              >
+                {kindLabel}
+              </span>
+            )}
+            {(s.authorHandle || s.publishedAt) && (
+              <span className="text-[9.5px]" style={{ color: INK_FAINT, fontFamily: SANS }}>
+                {s.authorHandle ? `by ${s.authorHandle}` : ""}
+                {s.authorHandle && s.publishedAt ? " · " : ""}
+                {s.publishedAt ?? ""}
+              </span>
+            )}
+          </div>
+        )}
+        {isSafeHttpUrl(s.waybackUrl) && s.waybackUrl !== s.url && (
+          <a
+            href={s.waybackUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Archived copy captured by the Wayback Machine"
+            className="break-all text-[10px] underline underline-offset-2 hover:opacity-80"
+            style={{ color: INK_FAINT, fontFamily: SANS }}
+          >
+            Archived copy ↗
+          </a>
+        )}
+      </div>
     );
   };
 
@@ -478,13 +549,13 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
           “{card.excerpt}”
         </blockquote>
       )}
-      {card.sourceUrls.length === 0 ? (
+      {card.sources.length === 0 ? (
         <span className="mt-auto text-[11px]" style={{ color: INK_FAINT, fontFamily: SANS }}>
           No source URL recorded
         </span>
       ) : (
-        <div className="mt-auto flex flex-col gap-1">
-          {shown.map(renderSourceLink)}
+        <div className="mt-auto flex flex-col gap-2">
+          {shown.map(renderSource)}
           {rest.length > 0 && (
             <details>
               <summary
@@ -493,26 +564,10 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
               >
                 +{rest.length} more source{rest.length === 1 ? "" : "s"}
               </summary>
-              <div className="mt-1.5 flex flex-col gap-1">{rest.map(renderSourceLink)}</div>
+              <div className="mt-1.5 flex flex-col gap-2">{rest.map(renderSource)}</div>
             </details>
           )}
-          {providerSources.map((u) => (
-            <span key={u} className="text-[10.5px]" style={{ color: INK_FAINT, fontFamily: SANS }}>
-              {providerLabel(u) ?? u}
-            </span>
-          ))}
-          {card.waybackUrl && (
-            <a
-              href={card.waybackUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Archived copy captured by the Wayback Machine"
-              className="break-all text-[10px] underline underline-offset-2 hover:opacity-80"
-              style={{ color: INK_FAINT, fontFamily: SANS }}
-            >
-              Archived copy ↗
-            </a>
-          )}
+          {providerSources.map(renderSource)}
         </div>
       )}
     </article>
@@ -544,7 +599,7 @@ export default function ReportView({
   const summarySourceTitle = String(
     (center?.data.summary_source_title as string | null | undefined) ?? ""
   ).trim();
-  const hasAttributedSummary = Boolean(summary && summarySourceUrl && isHttpSource(summarySourceUrl));
+  const hasAttributedSummary = Boolean(summary && summarySourceUrl && isSafeHttpUrl(summarySourceUrl));
 
   // Profile line — only what the record actually contains.
   const propsData = (center?.data.props ?? {}) as Record<string, unknown>;
@@ -648,12 +703,10 @@ export default function ReportView({
       excerpt: trimExcerpt(g.best.data.excerpt),
       tier: (g.best.data.trust_tier as TrustTier) ?? undefined,
       confidence: typeof g.best.data.confidence === "number" ? g.best.data.confidence : 0.5,
-      sourceUrls: g.sourceUrls,
-      titles: sourceTitles(g.claims),
-      waybackUrl: firstWayback(g.claims),
+      sources: cardSources(g.claims),
     })),
     ...otherClaims.map((c) => {
-      const u = String((c.data.source_url as string) || "");
+      const u = String((c.data.source_url as string) || "").trim();
       return {
         key: c.id,
         type: String((c.data.type as string) || "CLAIM"),
@@ -662,9 +715,7 @@ export default function ReportView({
         excerpt: trimExcerpt(c.data.excerpt),
         tier: (c.data.trust_tier as TrustTier) ?? undefined,
         confidence: typeof c.data.confidence === "number" ? c.data.confidence : 0.5,
-        sourceUrls: u ? [u] : [],
-        titles: sourceTitles([c]),
-        waybackUrl: firstWayback([c]),
+        sources: cardSources([c]),
       };
     }),
   ];
@@ -1130,15 +1181,21 @@ export default function ReportView({
               <div className="mb-1 text-[12px] leading-snug">
                 {`${c.child || name} = ${c.parent_a} × ${c.parent_b}${c.extra_parents?.length ? " × " + c.extra_parents.join(" × ") : ""}`}
               </div>
-              <a
-                href={c.source_url}
-                target="_blank"
-                rel="noreferrer"
-                className="text-[9.5px] underline"
-                style={{ color: "#8B9A8E" }}
-              >
-                {c.source_url}
-              </a>
+              {isSafeHttpUrl(c.source_url) ? (
+                <a
+                  href={c.source_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[9.5px] underline break-all"
+                  style={{ color: "#8B9A8E" }}
+                >
+                  {c.source_url}
+                </a>
+              ) : (
+                <span className="text-[9.5px] break-all" style={{ color: "#5A6B5F" }}>
+                  {c.source_url}
+                </span>
+              )}
             </div>
           ))}
         </div>

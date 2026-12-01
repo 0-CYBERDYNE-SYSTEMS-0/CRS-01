@@ -109,6 +109,10 @@ export async function fetchEdgeEvidence(
             // Archived copy of the source when one was captured; null means
             // exactly "no capture on record", never "we didn't check".
             waybackUrl: o.wayback_url ?? null,
+            // Source provenance (Phase B) — snake_case or camelCase, or null.
+            sourceKind: o.source_kind ?? o.sourceKind ?? null,
+            authorHandle: o.author_handle ?? o.authorHandle ?? null,
+            publishedAt: o.published_at ?? o.publishedAt ?? null,
           })
         ),
       })

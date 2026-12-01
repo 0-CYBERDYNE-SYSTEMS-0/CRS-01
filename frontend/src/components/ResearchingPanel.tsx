@@ -1,7 +1,7 @@
 "use client";
 
 import type { LineageClaim } from "@/lib/types";
-import { getTrustTierLabel, getTrustTierColor } from "@/lib/types";
+import { getTrustTierLabel, getTrustTierColor, isSafeHttpUrl } from "@/lib/types";
 import type { StageInfo } from "@/lib/types";
 
 interface ResearchingPanelProps {
@@ -187,20 +187,34 @@ export default function ResearchingPanel({
                     />
                   </div>
 
-                  <a
-                    href={c.source_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block text-[11px] leading-relaxed text-[var(--text-muted)] hover:text-[var(--accent)]"
-                  >
-                    <span className="font-medium text-[var(--text-primary)]">
-                      {c.source_title || c.source_url}
-                    </span>
-                    {c.snippet_excerpt ? ` — ${c.snippet_excerpt}` : ""}
-                    <span className="ml-1 text-[10px] text-[var(--text-faint)]">
-                      · {c.source_engine}
-                    </span>
-                  </a>
+                  {isSafeHttpUrl(c.source_url) ? (
+                    <a
+                      href={c.source_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="block text-[11px] leading-relaxed text-[var(--text-muted)] hover:text-[var(--accent)]"
+                    >
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {c.source_title || c.source_url}
+                      </span>
+                      {c.snippet_excerpt ? ` — ${c.snippet_excerpt}` : ""}
+                      <span className="ml-1 text-[10px] text-[var(--text-faint)]">
+                        · {c.source_engine}
+                      </span>
+                    </a>
+                  ) : (
+                    // Provider pseudo-URL (tavily://, perplexity://) — shown as
+                    // text; never becomes a clickable link.
+                    <div className="block text-[11px] leading-relaxed text-[var(--text-faint)]">
+                      <span className="font-medium text-[var(--text-muted)]">
+                        {c.source_title || c.source_url}
+                      </span>
+                      {c.snippet_excerpt ? ` — ${c.snippet_excerpt}` : ""}
+                      <span className="ml-1 text-[10px] text-[var(--text-faint)]">
+                        · {c.source_engine}
+                      </span>
+                    </div>
+                  )}
                 </li>
               );
             })}
