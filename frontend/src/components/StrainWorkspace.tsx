@@ -523,7 +523,7 @@ function WorkspaceInner() {
   ) : null;
 
   return (
-  <div className="flex h-screen flex-col overflow-hidden">
+  <div className="flex h-screen h-dvh flex-col overflow-hidden">
     {/* ── Header ──────────────────────────────────────────── */}
     <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] bg-[var(--bg-deep)]/90 px-3 py-2 sm:gap-4 sm:px-6 sm:py-2.5">
       <div className="flex shrink-0 items-center gap-2 sm:gap-3">
@@ -628,7 +628,7 @@ function WorkspaceInner() {
     </div>
 
     {/* ── Workspace ────────────────────────────────────────── */}
-    <main className="min-h-0 flex-1">
+    <main className="min-h-0 flex-1 overflow-hidden">
       {view === "graph" && (
         <>
         <div className="flex h-full flex-col md:flex-row">
