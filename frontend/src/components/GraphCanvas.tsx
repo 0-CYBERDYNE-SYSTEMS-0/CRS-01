@@ -30,19 +30,24 @@ const TEXT_FAINT = "#5A6B5F";
 const ACCENT = TIER_VERIFIED;
 
 // =============================================================================
-// Polar geometry — 460×460 wheel with subject at center.
+// Polar geometry — 580×580 base wheel with subject at center, paired with a
+// dynamic viewBox computed from actual relaxed node + label bounds so nothing
+// ever clips or collides across desktop, laptop, tablet, or phone viewports.
 //
 // Sector spans are disjoint by construction (there is a ≥9° moat between
 // neighbors) so parents can never land in the claim arc or vice versa.
 // Angles are SVG radians: 0 = right, +π/2 = bottom, π = left, 3π/2 = top.
 // =============================================================================
 
-const WHEEL_W = 460;
-const WHEEL_H = 460;
-const WHEEL_CX = WHEEL_W / 2;
-const WHEEL_CY = WHEEL_H / 2;
-const WHEEL_R_MIN = 78;
-const WHEEL_R_MAX = 196;
+export const WHEEL_W = 580;
+export const WHEEL_H = 580;
+export const WHEEL_CX = WHEEL_W / 2;
+export const WHEEL_CY = WHEEL_H / 2;
+export const WHEEL_R_MIN = 104;
+export const WHEEL_R_MAX = 236;
+const CENTER_R = 46;
+const SECTOR_ARC_OUTER = WHEEL_R_MAX + 14;
+const SECTOR_LABEL_R = WHEEL_R_MAX + 32;
 
 const SECTOR_SPANS: Record<string, [number, number]> = {
   parent:  [-Math.PI * 0.45,  Math.PI * 0.08], // top → upper-right
@@ -58,6 +63,13 @@ export interface PolarPlacement {
   y: number;
   angle: number;
   sectorId: SectorId;
+}
+
+export interface WheelBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 function nodeBox(n: NeighborhoodNode): { w: number; h: number } {
@@ -137,23 +149,27 @@ function bucketNodes(
 // ── Deterministic overlap relaxation ─────────────────────────────────
 // Polar placement alone lets sibling cards collide when confidences (and
 // therefore radii) are close. Push overlapping boxes apart along their
-// shallowest axis, keep everyone inside the wheel, off the center disc,
-// and (weakly) inside their own sector.
+// shallowest axis, keep every card's actual rectangle clear of the center
+// disc, and let the outer viewBox expand to fit instead of crushing cards
+// against fixed walls.
 function relaxPlacements(
   placements: Map<string, PolarPlacement>,
   nodesById: Map<string, NeighborhoodNode>
 ) {
   const ids = Array.from(placements.keys());
-  if (ids.length < 2) return;
+  if (ids.length === 0) return;
 
   const pos = ids.map((id) => ({ ...placements.get(id)! }));
   const orig = ids.map((id) => ({ ...placements.get(id)! }));
   const half = ids.map((id) => {
     const b = nodeBox(nodesById.get(id)!);
-    return { w: b.w / 2 + 4, h: b.h / 2 + 4 };
+    return { w: b.w / 2 + 6, h: b.h / 2 + 6 };
   });
 
-  const ITER = 80;
+  const ITER = 120;
+  const maxSoftRadius = WHEEL_R_MAX + 84;
+  const minCenterClear = CENTER_R + 12;
+
   for (let it = 0; it < ITER; it++) {
     let moved = false;
     for (let i = 0; i < pos.length; i++) {
@@ -164,7 +180,7 @@ function relaxPlacements(
         const oy = half[i].h + half[j].h - Math.abs(dy);
         if (ox > 0 && oy > 0) {
           moved = true;
-          if (ox < oy * 0.8) {
+          if (ox < oy * 0.85) {
             const push = (dx >= 0 ? 1 : -1) * (ox / 2 + 0.5);
             a.x -= push; b.x += push;
           } else {
@@ -174,25 +190,43 @@ function relaxPlacements(
         }
       }
     }
+
+    // Gentle spring toward sector origin fades out over the second half so
+    // the final iterations finish with zero residual overlaps.
+    const spring = it < 72 ? 0.025 * (1 - it / 72) : 0;
+
     for (let i = 0; i < pos.length; i++) {
       const p = pos[i], o = orig[i];
-      // Weak spring back toward the sector placement so relaxation
-      // resolves collisions without letting nodes wander between arcs.
-      p.x += (o.x - p.x) * 0.03;
-      p.y += (o.y - p.y) * 0.03;
-      // Keep inside the wheel frame…
-      p.x = Math.min(Math.max(p.x, half[i].w + 4), WHEEL_W - half[i].w - 4);
-      p.y = Math.min(Math.max(p.y, half[i].h + 6), WHEEL_H - half[i].h - 8);
-      // …and off the center disc.
-      const ddx = p.x - WHEEL_CX, ddy = p.y - WHEEL_CY;
-      const dist = Math.hypot(ddx, ddy);
-      const minDist = 64;
-      if (dist < minDist && dist > 0.001) {
-        p.x = WHEEL_CX + (ddx / dist) * minDist;
-        p.y = WHEEL_CY + (ddy / dist) * minDist;
+      if (spring > 0) {
+        p.x += (o.x - p.x) * spring;
+        p.y += (o.y - p.y) * spring;
+      }
+
+      // Soft outer leash so dense clusters stay cohesive without colliding.
+      const rdx = p.x - WHEEL_CX, rdy = p.y - WHEEL_CY;
+      const rdist = Math.hypot(rdx, rdy);
+      if (rdist > maxSoftRadius && rdist > 0.001) {
+        const pull = (rdist - maxSoftRadius) * 0.25;
+        p.x -= (rdx / rdist) * pull;
+        p.y -= (rdy / rdist) * pull;
+      }
+
+      // Exact AABB-vs-circle clearance around the center subject disc.
+      const closestX = Math.max(p.x - half[i].w, Math.min(WHEEL_CX, p.x + half[i].w));
+      const closestY = Math.max(p.y - half[i].h, Math.min(WHEEL_CY, p.y + half[i].h));
+      const cdist = Math.hypot(closestX - WHEEL_CX, closestY - WHEEL_CY);
+      if (cdist < minCenterClear) {
+        const vdx = p.x - WHEEL_CX, vdy = p.y - WHEEL_CY;
+        const vlen = Math.hypot(vdx, vdy);
+        const dirX = vlen > 0.001 ? vdx / vlen : Math.cos(o.angle);
+        const dirY = vlen > 0.001 ? vdy / vlen : Math.sin(o.angle);
+        const push = minCenterClear - cdist + 1;
+        p.x += dirX * push;
+        p.y += dirY * push;
+        moved = true;
       }
     }
-    if (!moved) break;
+    if (!moved && spring === 0) break;
   }
 
   ids.forEach((id, i) => {
@@ -200,6 +234,84 @@ function relaxPlacements(
     p.x = pos[i].x;
     p.y = pos[i].y;
   });
+}
+
+/** Compute per-sector label coordinates clear of any relaxed node cards. */
+function computeSectorLabelPositions(
+  placements: Map<string, PolarPlacement>,
+  nodesById: Map<string, NeighborhoodNode>
+): Record<SectorId, { x: number; y: number }> {
+  const result = {} as Record<SectorId, { x: number; y: number }>;
+
+  (Object.keys(SECTOR_SPANS) as SectorId[]).forEach((sid) => {
+    const [a0, a1] = SECTOR_SPANS[sid];
+    const am = (a0 + a1) / 2;
+    const ux = Math.cos(am);
+    const uy = Math.sin(am);
+    let maxProj = SECTOR_ARC_OUTER + 8;
+
+    for (const [id, p] of placements.entries()) {
+      if (p.sectorId !== sid) continue;
+      const node = nodesById.get(id);
+      if (!node) continue;
+      const b = nodeBox(node);
+      // Project card's farthest corner along the sector midpoint ray.
+      const relX = p.x - WHEEL_CX;
+      const relY = p.y - WHEEL_CY;
+      const proj =
+        relX * ux +
+        relY * uy +
+        Math.abs(ux) * (b.w / 2) +
+        Math.abs(uy) * (b.h / 2);
+      if (proj > maxProj) maxProj = proj;
+    }
+
+    const lr = Math.max(SECTOR_LABEL_R, maxProj + 14);
+    result[sid] = {
+      x: WHEEL_CX + ux * lr,
+      y: WHEEL_CY + uy * lr,
+    };
+  });
+
+  return result;
+}
+
+/** Exact viewBox covering the wheel backdrop, all relaxed cards, and sector labels. */
+function computeWheelBounds(
+  placements: Map<string, PolarPlacement>,
+  nodesById: Map<string, NeighborhoodNode>,
+  sectorLabels: Record<SectorId, { x: number; y: number }>
+): WheelBounds {
+  let minX = WHEEL_CX - SECTOR_ARC_OUTER;
+  let maxX = WHEEL_CX + SECTOR_ARC_OUTER;
+  let minY = WHEEL_CY - SECTOR_ARC_OUTER;
+  let maxY = WHEEL_CY + SECTOR_ARC_OUTER;
+
+  for (const pos of Object.values(sectorLabels)) {
+    minX = Math.min(minX, pos.x - 42);
+    maxX = Math.max(maxX, pos.x + 42);
+    minY = Math.min(minY, pos.y - 12);
+    maxY = Math.max(maxY, pos.y + 12);
+  }
+
+  for (const [id, p] of placements.entries()) {
+    const node = nodesById.get(id);
+    if (!node) continue;
+    const b = nodeBox(node);
+    minX = Math.min(minX, p.x - b.w / 2);
+    maxX = Math.max(maxX, p.x + b.w / 2);
+    minY = Math.min(minY, p.y - b.h / 2);
+    maxY = Math.max(maxY, p.y + b.h / 2);
+  }
+
+  const PAD_X = 24;
+  const PAD_Y = 22;
+  return {
+    x: minX - PAD_X,
+    y: minY - PAD_Y,
+    width: maxX - minX + PAD_X * 2,
+    height: maxY - minY + PAD_Y * 2,
+  };
 }
 
 // ── Wheel capacity ───────────────────────────────────────────────────
@@ -212,7 +324,12 @@ export const WHEEL_CLAIM_LIMIT = 6;
 export function computeWheelData(
   response: NeighborhoodResponse,
   showDisagreements: boolean
-): { placements: Map<string, PolarPlacement>; hiddenClaims: number } {
+): {
+  placements: Map<string, PolarPlacement>;
+  hiddenClaims: number;
+  bounds: WheelBounds;
+  sectorLabelPositions: Record<SectorId, { x: number; y: number }>;
+} {
   const placements = new Map<string, PolarPlacement>();
   const buckets = bucketNodes(response.nodes, response, showDisagreements);
 
@@ -233,8 +350,8 @@ export function computeWheelData(
       const angle = a0 + (a1 - a0) * (items.length <= 1 ? 0.5 : (i + 0.5) / items.length);
       const conf = (n.data.confidence ?? 0.5);
       // Three staggered radius lanes break the "same ring" pile-up before
-      // relaxation runs; ±14 keeps radial ≈ confidence legible.
-      const lane = ((i % 3) - 1) * 14;
+      // relaxation runs; ±18 keeps radial ≈ confidence legible.
+      const lane = ((i % 3) - 1) * 18;
       const dist = WHEEL_R_MIN + conf * (WHEEL_R_MAX - WHEEL_R_MIN) + lane;
       placements.set(n.id, {
         x: WHEEL_CX + Math.cos(angle) * dist,
@@ -247,7 +364,9 @@ export function computeWheelData(
 
   const nodesById = new Map(response.nodes.map((n) => [n.id, n]));
   relaxPlacements(placements, nodesById);
-  return { placements, hiddenClaims };
+  const sectorLabelPositions = computeSectorLabelPositions(placements, nodesById);
+  const bounds = computeWheelBounds(placements, nodesById, sectorLabelPositions);
+  return { placements, hiddenClaims, bounds, sectorLabelPositions };
 }
 
 // =============================================================================
@@ -288,6 +407,8 @@ function lineageRoleLabel(response: NeighborhoodResponse, nodeId: string): strin
 function PolarWheel({
   response,
   placements,
+  bounds,
+  sectorLabelPositions,
   hoveredId,
   selectedId,
   onHover,
@@ -295,6 +416,8 @@ function PolarWheel({
 }: {
   response: NeighborhoodResponse;
   placements: Map<string, PolarPlacement>;
+  bounds: WheelBounds;
+  sectorLabelPositions: Record<SectorId, { x: number; y: number }>;
   hoveredId: string | null;
   selectedId: string | null;
   onHover: (id: string | null) => void;
@@ -347,7 +470,10 @@ function PolarWheel({
     <>
       {/* ── Layer 0: click-empty-space to deselect ─────────────── */}
       <rect
-        x={0} y={0} width={WHEEL_W} height={WHEEL_H}
+        x={bounds.x - bounds.width}
+        y={bounds.y - bounds.height}
+        width={bounds.width * 3}
+        height={bounds.height * 3}
         fill="transparent"
         onClick={() => onSelect(null)}
       />
@@ -368,17 +494,14 @@ function PolarWheel({
       {/* ── Layer 1: sector arcs ──────────────────────────────── */}
       {(Object.keys(SECTOR_SPANS) as SectorId[]).map((sid) => {
         const [a0, a1] = SECTOR_SPANS[sid];
-        const r1 = WHEEL_R_MIN, r2 = WHEEL_R_MAX + 14;
+        const r1 = WHEEL_R_MIN, r2 = SECTOR_ARC_OUTER;
         const x0 = WHEEL_CX + Math.cos(a0) * r1, y0 = WHEEL_CY + Math.sin(a0) * r1;
         const x1 = WHEEL_CX + Math.cos(a1) * r1, y1 = WHEEL_CY + Math.sin(a1) * r1;
         const x2 = WHEEL_CX + Math.cos(a1) * r2, y2 = WHEEL_CY + Math.sin(a1) * r2;
         const x3 = WHEEL_CX + Math.cos(a0) * r2, y3 = WHEEL_CY + Math.sin(a0) * r2;
         const large = a1 - a0 > Math.PI ? 1 : 0;
         const color = SECTOR_LABELS[sid].color;
-        const am = (a0 + a1) / 2;
-        const lr = WHEEL_R_MAX + 30;
-        const lx = Math.min(Math.max(WHEEL_CX + Math.cos(am) * lr, 36), WHEEL_W - 36);
-        const ly = Math.min(Math.max(WHEEL_CY + Math.sin(am) * lr, 14), WHEEL_H - 14);
+        const labelPos = sectorLabelPositions[sid];
         return (
           <g key={sid}>
             <path
@@ -386,7 +509,18 @@ function PolarWheel({
               fill={color} fillOpacity={0.05}
               stroke={color} strokeOpacity={0.28} strokeDasharray="2 5"
             />
-            <text x={lx} y={ly} textAnchor="middle" fill={color} fontFamily="Inter, sans-serif" fontSize={9.5} letterSpacing="0.16em" fontWeight={500}>
+            <text
+              x={labelPos.x}
+              y={labelPos.y}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              fill={color}
+              fontFamily="Inter, sans-serif"
+              fontSize={9.5}
+              letterSpacing="0.16em"
+              fontWeight={500}
+              pointerEvents="none"
+            >
               {SECTOR_LABELS[sid].label}
             </text>
           </g>
@@ -490,6 +624,7 @@ function PolarWheel({
         <HoverPopover
           node={hoveredNode}
           placement={hoveredPlacement}
+          bounds={bounds}
           edgeCount={response.edges.filter(
             (e) => e.source === hoveredId || e.target === hoveredId
           ).length}
@@ -504,14 +639,17 @@ function PolarWheel({
 // ---------------------------------------------------------------------------
 
 const POPOVER_W = 176;
+const POPOVER_H = 112;
 
 function HoverPopover({
   node,
   placement,
+  bounds,
   edgeCount,
 }: {
   node: NeighborhoodNode;
   placement: PolarPlacement;
+  bounds: WheelBounds;
   edgeCount: number;
 }) {
   const tier: TrustTier | undefined = node.data.trust_tier;
@@ -521,11 +659,15 @@ function HoverPopover({
   const rel = (node.data.relation as string) || "related";
   const conf = Math.round((node.data.confidence ?? 0.5) * 100);
 
-  // Place above-left of the node; clamp inside the wheel viewBox.
+  // Place above-right of the node, flipping and clamping inside the dynamic viewBox.
   let px = placement.x + 14;
-  let py = placement.y - 118;
-  if (px + POPOVER_W > WHEEL_W - 8) px = placement.x - POPOVER_W - 14;
-  if (py < 8) py = placement.y + 26;
+  let py = placement.y - POPOVER_H - 8;
+  if (px + POPOVER_W > bounds.x + bounds.width - 8) px = placement.x - POPOVER_W - 14;
+  if (px < bounds.x + 8) px = bounds.x + 8;
+  if (py < bounds.y + 8) py = placement.y + 26;
+  if (py + POPOVER_H > bounds.y + bounds.height - 8) {
+    py = Math.max(bounds.y + 8, bounds.y + bounds.height - POPOVER_H - 8);
+  }
 
   return (
     <foreignObject
@@ -608,7 +750,7 @@ export default function GraphCanvas({
   const dragState = useRef<{ px: number; py: number; panX: number; panY: number } | null>(null);
   const dragMoved = useRef(false);
 
-  const { placements, hiddenClaims } = useMemo(
+  const { placements, hiddenClaims, bounds, sectorLabelPositions } = useMemo(
     () => computeWheelData(response, showDisagreements),
     [response, showDisagreements]
   );
@@ -617,14 +759,21 @@ export default function GraphCanvas({
     (e) => e.data?.agreement === "disagreement"
   ).length;
 
+  const vbCenterX = bounds.x + bounds.width / 2;
+  const vbCenterY = bounds.y + bounds.height / 2;
+
   // ── Zoom / pan helpers ─────────────────────────────────────────────
-  const clampPan = useCallback((p: { x: number; y: number }, z: number) => {
-    const lim = (WHEEL_W / 2) * (z - 1);
-    return {
-      x: Math.min(Math.max(p.x, -lim), lim),
-      y: Math.min(Math.max(p.y, -lim), lim),
-    };
-  }, []);
+  const clampPan = useCallback(
+    (p: { x: number; y: number }, z: number) => {
+      const limX = (bounds.width / 2) * (z - 1);
+      const limY = (bounds.height / 2) * (z - 1);
+      return {
+        x: Math.min(Math.max(p.x, -limX), limX),
+        y: Math.min(Math.max(p.y, -limY), limY),
+      };
+    },
+    [bounds.width, bounds.height]
+  );
 
   const applyZoom = useCallback(
     (nextRaw: number) => {
@@ -661,7 +810,10 @@ export default function GraphCanvas({
     const svg = svgRef.current;
     if (!svg) return 1;
     const r = svg.getBoundingClientRect();
-    return WHEEL_W / Math.max(1, Math.min(r.width, r.height));
+    return Math.max(
+      bounds.width / Math.max(1, r.width),
+      bounds.height / Math.max(1, r.height)
+    );
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -696,117 +848,127 @@ export default function GraphCanvas({
     [onSelect]
   );
 
-  const transform = `translate(${(1 - zoom) * WHEEL_CX + pan.x} ${(1 - zoom) * WHEEL_CY + pan.y}) scale(${zoom})`;
+  const transform = `translate(${(1 - zoom) * vbCenterX + pan.x} ${(1 - zoom) * vbCenterY + pan.y}) scale(${zoom})`;
 
   return (
     <div
-      className="pane-vignette relative h-full w-full overflow-hidden"
+      className="pane-vignette relative flex h-full w-full flex-col overflow-hidden"
       style={{
         background: BG_DEEP,
         backgroundImage:
           "radial-gradient(circle at 30% 25%, rgba(212,160,23,0.07), transparent 60%), radial-gradient(circle at 70% 80%, rgba(45,212,191,0.06), transparent 65%)",
       }}
     >
-      <svg
-        ref={svgRef}
-        viewBox={`0 0 ${WHEEL_W} ${WHEEL_H}`}
-        preserveAspectRatio="xMidYMid meet"
-        style={{
-          width: "100%",
-          height: "100%",
-          display: "block",
-          cursor: dragState.current ? "grabbing" : zoom > MIN_ZOOM ? "grab" : "default",
-          touchAction: "none",
-        }}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onDoubleClick={resetView}
-      >
-        <g transform={transform}>
-          <PolarWheel
-            response={response}
-            placements={placements}
-            hoveredId={hoveredId}
-            selectedId={selectedId}
-            onHover={setHoveredId}
-            onSelect={guardedSelect}
-          />
-        </g>
-      </svg>
-
-      {/* ── Top-left chrome: disputes toggle + status ──────────── */}
-      <div className="pointer-events-none absolute left-3.5 top-3.5 z-10 flex flex-col items-start gap-1.5">
-        {disagreementCount > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowDisagreements((v) => !v)}
-            className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] uppercase tracking-[0.1em] transition-colors"
-            style={{
-              borderColor: showDisagreements ? TIER_CONTRADICTED : BORDER,
-              color: showDisagreements ? TIER_CONTRADICTED : TEXT_MUTED,
-              background: showDisagreements ? "rgba(239,68,68,0.12)" : "rgba(19,26,21,0.72)",
-              backdropFilter: "blur(10px)",
-            }}
-          >
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{ background: showDisagreements ? TIER_CONTRADICTED : TEXT_FAINT }}
-              aria-hidden
+      {/* ── Interactive SVG stage (fills all height above legend footer) ─ */}
+      <div className="relative min-h-0 flex-1 overflow-hidden pt-9 sm:pt-0">
+        <svg
+          ref={svgRef}
+          viewBox={`${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`}
+          preserveAspectRatio="xMidYMid meet"
+          style={{
+            width: "100%",
+            height: "100%",
+            display: "block",
+            cursor: dragState.current ? "grabbing" : zoom > MIN_ZOOM ? "grab" : "default",
+            touchAction: "none",
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onDoubleClick={resetView}
+        >
+          <g transform={transform}>
+            <PolarWheel
+              response={response}
+              placements={placements}
+              bounds={bounds}
+              sectorLabelPositions={sectorLabelPositions}
+              hoveredId={hoveredId}
+              selectedId={selectedId}
+              onHover={setHoveredId}
+              onSelect={guardedSelect}
             />
-            {disagreementCount} disput{disagreementCount === 1 ? "e" : "es"}
-          </button>
-        )}
-        {status && (
-          <div
-            className="pointer-events-auto rounded-full border px-3 py-1 text-[10px] uppercase tracking-[0.08em]"
-            style={{
-              borderColor: BORDER,
-              color: TEXT_MUTED,
-              background: "rgba(19,26,21,0.9)",
-            }}
-          >
-            {status}
-          </div>
-        )}
+          </g>
+        </svg>
+
+        {/* ── Top-left chrome: disputes toggle + status ──────────── */}
+        <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col items-start gap-1.5 sm:left-3.5 sm:top-3.5">
+          {disagreementCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowDisagreements((v) => !v)}
+              className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] uppercase tracking-[0.1em] transition-colors"
+              style={{
+                borderColor: showDisagreements ? TIER_CONTRADICTED : BORDER,
+                color: showDisagreements ? TIER_CONTRADICTED : TEXT_MUTED,
+                background: showDisagreements ? "rgba(239,68,68,0.12)" : "rgba(19,26,21,0.72)",
+                backdropFilter: "blur(10px)",
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ background: showDisagreements ? TIER_CONTRADICTED : TEXT_FAINT }}
+                aria-hidden
+              />
+              {disagreementCount} disput{disagreementCount === 1 ? "e" : "es"}
+            </button>
+          )}
+          {status && (
+            <div
+              className="pointer-events-auto rounded-full border px-3 py-1 text-[10px] uppercase tracking-[0.08em]"
+              style={{
+                borderColor: BORDER,
+                color: TEXT_MUTED,
+                background: "rgba(19,26,21,0.9)",
+              }}
+            >
+              {status}
+            </div>
+          )}
+        </div>
+
+        {/* ── Top-right chrome: zoom controls ────────────────────── */}
+        <div className="absolute right-3 top-3 z-10 flex flex-col gap-1.5 sm:right-3.5 sm:top-3.5">
+          {[
+            { label: "Zoom in", glyph: "+", action: () => applyZoom(zoom * 1.4), disabled: zoom >= MAX_ZOOM },
+            { label: "Zoom out", glyph: "−", action: () => applyZoom(zoom / 1.4), disabled: zoom <= MIN_ZOOM },
+            { label: "Fit to view", glyph: "⛶", action: resetView, disabled: zoom <= MIN_ZOOM },
+          ].map((b) => (
+            <button
+              key={b.label}
+              type="button"
+              title={b.label}
+              aria-label={b.label}
+              disabled={b.disabled}
+              onClick={b.action}
+              className="flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-lg border text-[14px] leading-none transition-colors disabled:cursor-default disabled:opacity-35"
+              style={{
+                borderColor: BORDER,
+                color: TEXT_MUTED,
+                background: "rgba(19,26,21,0.72)",
+                backdropFilter: "blur(10px)",
+              }}
+              onMouseEnter={(e) => { if (!b.disabled) { e.currentTarget.style.color = TEXT_PRIMARY; e.currentTarget.style.borderColor = ACCENT; } }}
+              onMouseLeave={(e) => { e.currentTarget.style.color = TEXT_MUTED; e.currentTarget.style.borderColor = BORDER; }}
+            >
+              {b.glyph}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* ── Top-right chrome: zoom controls ────────────────────── */}
-      <div className="absolute right-3.5 top-3.5 z-10 flex flex-col gap-1.5">
-        {[
-          { label: "Zoom in", glyph: "+", action: () => applyZoom(zoom * 1.4), disabled: zoom >= MAX_ZOOM },
-          { label: "Zoom out", glyph: "−", action: () => applyZoom(zoom / 1.4), disabled: zoom <= MIN_ZOOM },
-          { label: "Fit to view", glyph: "⛶", action: resetView, disabled: zoom <= MIN_ZOOM },
-        ].map((b) => (
-          <button
-            key={b.label}
-            type="button"
-            title={b.label}
-            aria-label={b.label}
-            disabled={b.disabled}
-            onClick={b.action}
-            className="flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-lg border text-[14px] leading-none transition-colors disabled:cursor-default disabled:opacity-35"
-            style={{
-              borderColor: BORDER,
-              color: TEXT_MUTED,
-              background: "rgba(19,26,21,0.72)",
-              backdropFilter: "blur(10px)",
-            }}
-            onMouseEnter={(e) => { if (!b.disabled) { e.currentTarget.style.color = TEXT_PRIMARY; e.currentTarget.style.borderColor = ACCENT; } }}
-            onMouseLeave={(e) => { e.currentTarget.style.color = TEXT_MUTED; e.currentTarget.style.borderColor = BORDER; }}
-          >
-            {b.glyph}
-          </button>
-        ))}
-      </div>
-
-      {/* ── Bottom chrome: legend + readout ────────────────────── */}
+      {/* ── Bottom chrome: dedicated footer bar — never overlaps graph ── */}
       <div
-        className="absolute inset-x-4 bottom-3.5 z-10 flex flex-wrap items-center justify-between gap-3 text-[9.5px] uppercase tracking-[0.1em]"
-        style={{ color: TEXT_MUTED }}
+        className="z-10 flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t px-3.5 py-2 text-[9.5px] uppercase tracking-[0.1em]"
+        style={{
+          borderColor: `${BORDER}88`,
+          background: "rgba(12, 33, 24, 0.88)",
+          color: TEXT_MUTED,
+          backdropFilter: "blur(8px)",
+        }}
       >
-        <span className="flex flex-wrap items-center gap-4">
+        <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full" style={{ background: TIER_COMMUNITY }} />
             Multi-source
@@ -822,7 +984,7 @@ export default function GraphCanvas({
             </span>
           )}
         </span>
-        <span className="flex items-center gap-4">
+        <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
           {hiddenClaims > 0 && (
             <span
               className="normal-case italic tracking-normal"
@@ -832,7 +994,7 @@ export default function GraphCanvas({
             </span>
           )}
           <span
-            className="normal-case italic tracking-normal"
+            className="hidden normal-case italic tracking-normal sm:inline"
             style={{ color: TEXT_FAINT, fontFamily: "var(--font-eb-garamond), 'EB Garamond', serif", fontSize: 11 }}
           >
             radial = confidence

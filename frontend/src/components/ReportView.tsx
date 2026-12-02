@@ -21,7 +21,13 @@ import {
   type NeighborhoodNode,
   type LineageClaim,
 } from "@/lib/types";
-import { computeWheelData } from "@/components/GraphCanvas";
+import {
+  computeWheelData,
+  WHEEL_CX,
+  WHEEL_CY,
+  WHEEL_R_MAX,
+  WHEEL_R_MIN,
+} from "@/components/GraphCanvas";
 import ShareCardMenu from "@/components/ShareCardMenu";
 
 // =============================================================================
@@ -56,7 +62,7 @@ function MiniWheel({
   response: NeighborhoodResponse;
   onClick: () => void;
 }) {
-  const placements = computeWheelData(response, false).placements;
+  const { placements, bounds } = computeWheelData(response, false);
   const centerNode = response.nodes.find((n) => n.id === response.center_node_id);
   const centerLabel = centerNode?.data.name ?? centerNode?.label ?? response.slug;
   const centerColor = getTrustTierColor(centerNode?.data.trust_tier as TrustTier);
@@ -69,12 +75,16 @@ function MiniWheel({
       className="group block w-full cursor-pointer rounded-xl border p-3 text-left transition-shadow hover:shadow-lg"
       style={{ borderColor: PAPER_EDGE, background: "#FBF8F0" }}
     >
-      <svg viewBox="0 0 460 460" style={{ width: "100%", display: "block" }}>
+      <svg
+        viewBox={`${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`}
+        preserveAspectRatio="xMidYMid meet"
+        style={{ width: "100%", display: "block" }}
+      >
         {[0.4, 0.6, 0.8, 1.0].map((v) => (
           <circle
             key={v}
-            cx={230} cy={230}
-            r={78 + v * (196 - 78)}
+            cx={WHEEL_CX} cy={WHEEL_CY}
+            r={WHEEL_R_MIN + v * (WHEEL_R_MAX - WHEEL_R_MIN)}
             fill="none"
             stroke={PAPER_EDGE}
             strokeOpacity={0.6}
@@ -87,21 +97,21 @@ function MiniWheel({
           const color = getTrustTierColor(node.data.trust_tier);
           return (
             <g key={id}>
-              <line x1={230} y1={230} x2={p.x} y2={p.y} stroke={color} strokeWidth={1.4} strokeOpacity={0.55} />
+              <line x1={WHEEL_CX} y1={WHEEL_CY} x2={p.x} y2={p.y} stroke={color} strokeWidth={1.6} strokeOpacity={0.55} />
               <rect
-                x={p.x - 8} y={p.y - 5}
-                width={16} height={10} rx={3}
-                fill="#F6F2E8" stroke={color} strokeWidth={1.4}
+                x={p.x - 10} y={p.y - 6}
+                width={20} height={12} rx={3.5}
+                fill="#F6F2E8" stroke={color} strokeWidth={1.6}
               />
             </g>
           );
         })}
-        <circle cx={230} cy={230} r={40} fill={PAPER} stroke={centerColor} strokeWidth={1.6} />
-        <circle cx={230} cy={230} r={40} fill={`${centerColor}1A`} />
-        <text x={230} y={224} textAnchor="middle" fontFamily={SANS} fontSize={9} letterSpacing="0.16em" fill={GOLD_DIM}>
+        <circle cx={WHEEL_CX} cy={WHEEL_CY} r={46} fill={PAPER} stroke={centerColor} strokeWidth={1.8} />
+        <circle cx={WHEEL_CX} cy={WHEEL_CY} r={46} fill={`${centerColor}1A`} />
+        <text x={WHEEL_CX} y={WHEEL_CY - 8} textAnchor="middle" fontFamily={SANS} fontSize={10} letterSpacing="0.16em" fill={GOLD_DIM}>
           SUBJECT
         </text>
-        <text x={230} y={244} textAnchor="middle" fontFamily={SERIF} fontSize={17} fontStyle="italic" fill={INK}>
+        <text x={WHEEL_CX} y={WHEEL_CY + 14} textAnchor="middle" fontFamily={SERIF} fontSize={19} fontStyle="italic" fill={INK}>
           {centerLabel.length > 14 ? centerLabel.slice(0, 13) + "…" : centerLabel}
         </text>
       </svg>
