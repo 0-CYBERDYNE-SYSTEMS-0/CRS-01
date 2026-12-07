@@ -25,10 +25,6 @@ def scratch_stores(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "CRS_PROVIDER_CACHE_PATH", str(tmp_path / "provider_cache.db")
     )
-    # Phase B: keep the entire suite network-free by default.
-    monkeypatch.setenv("CRS_PAGE_FETCH_ENABLED", "false")
-    monkeypatch.setenv("CRS_WAYBACK_CDX_ENABLED", "false")
-    monkeypatch.setenv("CRS_INTERNET_ARCHIVE_ENABLED", "false")
     if os.environ.get("CRS_LIVE_TESTS", "").strip() not in ("1", "true", "yes"):
         for _var in (
             "CRS_LLM_API_KEY",
@@ -36,8 +32,6 @@ def scratch_stores(tmp_path, monkeypatch):
             "CRS_LLM_MODEL",
             "OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
-            "PERPLEXITY_API_KEY",
-            "TAVILY_API_KEY",
             "SEARXNG_URL",
             "SEARXNG_ENGINES",
             "SEARXNG_AUTH_HEADER",

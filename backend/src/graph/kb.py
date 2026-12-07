@@ -493,17 +493,8 @@ def upsert_strain(
 
 
 def _classify_source_kind(url: str, engine: str = "") -> Optional[str]:
-    """Best-effort source-kind classification for a sources row.
-
-    Imported lazily so the graph layer does not hard-depend on the research
-    package at import time; a failure degrades to NULL (unknown), never an
-    error on the write path.
-    """
-    try:
-        from ..ingestion.research.page_fetcher import classify_source_kind
-        return classify_source_kind(url, engine)
-    except Exception:  # noqa: BLE001 - classification is best-effort
-        return None
+    from .agreement import classify_source_kind
+    return classify_source_kind(url, engine)
 
 
 def upsert_source(

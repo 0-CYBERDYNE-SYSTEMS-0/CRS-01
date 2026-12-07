@@ -14,13 +14,12 @@ from src.ingestion.research.extractor import (
     consensus,
     LineageClaim,
 )
-from src.ingestion.research.wikipedia_full import (
+from src.ingestion.research.providers import (
+    ProviderResult,
     fetch_wikipedia_full,
     _strip_wikitext,
-    _find_infobox_blocks,
     _flatten_infobox,
 )
-from src.ingestion.research.providers import ProviderResult
 from src.ingestion.research.orchestrator import ResearchOrchestrator
 
 # Gate for every test that touches the live network.
@@ -136,18 +135,6 @@ class TestExtractionPatterns:
 # ---------------------------------------------------------------------------
 
 class TestWikitextParsing:
-    def test_find_infobox_blocks_balanced(self):
-        text = (
-            "Before text.\n"
-            "{{Infobox cultivar\n| name = X\n| hybrid = A ×\n\nB\n}}\n"
-            "After text."
-        )
-        blocks = _find_infobox_blocks(text)
-        assert len(blocks) == 1
-        s, e = blocks[0]
-        assert "{{Infobox" in text[s:e]
-        assert "}}" in text[e - 2 : e]
-
     def test_flatten_infobox_merges_multiline_values(self):
         raw = (
             "{{Infobox cultivar\n"

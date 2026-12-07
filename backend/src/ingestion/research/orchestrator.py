@@ -32,11 +32,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..ledger import ledger_path
 from ...graph.agreement import any_parent_sets_conflict, independent_domains
 from ...graph.kb import canonical_display_name, normalize_slug
-from . import page_fetcher
 from .providers import (
-    PRIMARY_HISTORY_DOMAINS,
     ProviderResult,
-    get_archive_providers,
+    fetch_wikipedia_full,
     get_research_providers,
 )
 from .extractor import (
@@ -45,7 +43,6 @@ from .extractor import (
     consensus as consensus_for,
 )
 from .llm_extractor import extract_with_llm, llm_configured
-from .wikipedia_full import fetch_wikipedia_full
 from .names import (
     _looks_like_cannabis,
     canonical_strain_name,
@@ -60,20 +57,12 @@ logger = logging.getLogger(__name__)
 MAX_DEPTH = int(os.environ.get("CRS_RESEARCH_MAX_DEPTH", "2"))
 MAX_NODES = int(os.environ.get("CRS_RESEARCH_MAX_NODES", "30"))
 PER_QUERY_LIMIT = int(os.environ.get("CRS_RESEARCH_PER_QUERY_LIMIT", "8"))
-# Bound on full-page enrichment fetches per run (subject/depth-0 only).
-MAX_PAGE_FETCHES = 6
 # One ledger path, resolved through ingestion.ledger (kept as a module
 # constant: tests patch this name to redirect appends + raw dumps).
 LEDGER_PATH = ledger_path()
 
 
 def _source_row(result: ProviderResult) -> Dict[str, Any]:
-    """Build a ``sources_visited`` row, carrying provenance when present.
-
-    ``source_kind`` / ``wayback_url`` are only added for results that
-    actually observed them (archive sweeps, enriched pages) so plain web
-    hits keep their lean shape.
-    """
     row: Dict[str, Any] = {
         "title": result.title,
         "url": result.url,
@@ -86,38 +75,6 @@ def _source_row(result: ProviderResult) -> Dict[str, Any]:
     if getattr(result, "archived_at", None) is not None:
         row["archived_at"] = result.archived_at
     return row
-
-
-def _enrichment_candidates(
-    results: List[ProviderResult],
-) -> List[ProviderResult]:
-    """Order results worth a full-page fetch, best bets first.
-
-    Snippet-less Perplexity citations (search hits the answer provider never
-    returned text for) and lineage databases come first, then forum threads
-    and archives, then any thin snippet.
-    """
-    ranked: List[Tuple[int, ProviderResult]] = []
-    seen: Set[str] = set()
-    for r in results:
-        if not r.url or r.url in seen:
-            continue
-        seen.add(r.url)
-        kind = r.source_kind or page_fetcher.classify_source_kind(r.url)
-        snippet = (r.snippet or "").strip()
-        if r.source == "perplexity" and not snippet:
-            rank = 0
-        elif kind == "lineage_db":
-            rank = 1
-        elif kind in ("forum_thread", "forum_archive"):
-            rank = 2
-        elif len(snippet) < 500:
-            rank = 3
-        else:
-            continue
-        ranked.append((rank, r))
-    ranked.sort(key=lambda item: item[0])
-    return [r for _, r in ranked]
 
 
 @dataclass
@@ -301,29 +258,12 @@ class ResearchOrchestrator:
         max_nodes: int = MAX_NODES,
         per_query_limit: int = PER_QUERY_LIMIT,
         ledger_path: Optional[Path] = None,
-        enrich_pages: bool = True,
-        archive_providers: Optional[List[Any]] = None,
     ) -> None:
         self.providers = providers if providers is not None else get_research_providers()
-        # Archive discovery (Wayback CDX / Internet Archive) is depth-0 only.
-        # An explicit ``archive_providers`` wins. Otherwise, when the caller
-        # injected ``providers`` (unit tests / deterministic runs), do NOT
-        # silently reach for the network: default to none. Only the genuine
-        # production path (no providers injected) discovers them from env.
-        if archive_providers is not None:
-            self.archive_providers = list(archive_providers)
-        elif providers is not None:
-            self.archive_providers = []
-        else:
-            self.archive_providers = get_archive_providers()
         self.max_depth = max_depth
         self.max_nodes = max_nodes
         self.per_query_limit = per_query_limit
         self.ledger_path = ledger_path or LEDGER_PATH
-        # Full-page enrichment is depth-0 only and still gated by
-        # CRS_PAGE_FETCH_ENABLED; the test suite disables that flag and
-        # monkeypatches page_fetcher.fetch_and_extract.
-        self.enrich_pages = enrich_pages
         self._urls_seen: Set[str] = set()
         self._nodes_visited: Set[str] = set()
 
@@ -556,99 +496,23 @@ class ResearchOrchestrator:
                     "Provider %s failed for %s: %s", provider.name, query, e
                 )
 
-        # Targeted primary-history sweeps: at the subject query, ask every
-        # capable provider for curated breeding-forum / lineage-DB / archive
-        # hits, not just whatever the open web ranked first.
+        # Targeted breeding-forum sweep at depth 0 (SearXNG).
         if depth == 0:
             for provider in self.providers:
-                extra: List[ProviderResult] = []
+                if not hasattr(provider, "search_forums"):
+                    continue
                 try:
-                    if hasattr(provider, "search_forums"):
-                        extra.extend(
-                            provider.search_forums(
-                                search_query, limit=self.per_query_limit
-                            )
-                        )
-                    if hasattr(provider, "search_domains"):
-                        extra.extend(
-                            provider.search_domains(
-                                f"{search_query} lineage genetics parents cross",
-                                PRIMARY_HISTORY_DOMAINS,
-                                limit=self.per_query_limit,
-                            )
-                        )
-                except Exception as e:
-                    logger.warning(
-                        "Primary-history sweep failed for %s: %s",
-                        provider.name, e,
+                    extra = provider.search_forums(
+                        search_query, limit=self.per_query_limit
                     )
+                except Exception as e:
+                    logger.warning("Forum sweep failed for %s: %s", provider.name, e)
+                    continue
                 for r in extra:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
                         results.append(r)
                         run.sources_visited.append(_source_row(r))
-
-            # Archive discovery — defunct forums (Wayback CDX) and the
-            # Internet Archive's texts/web collections. Depth-0 only; the
-            # providers are env-gated and disabled for offline tests.
-            for provider in self.archive_providers:
-                try:
-                    archive_results = provider.search(
-                        search_query, limit=self.per_query_limit
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Archive provider %s failed for %s: %s",
-                        provider.name, query, e,
-                    )
-                    continue
-                for r in archive_results:
-                    if r.url and r.url not in self._urls_seen:
-                        self._urls_seen.add(r.url)
-                        results.append(r)
-                        run.sources_visited.append(_source_row(r))
-
-        # Full-page enrichment: snippet-less citations, lineage DBs, forum
-        # threads, and thin snippets get a real body before the cannabis
-        # gate, so the extractor sees the page instead of a teaser.
-        # Depth-0 only, bounded, and cleanly patchable via
-        # page_fetcher.fetch_and_extract.
-        if depth == 0 and self.enrich_pages and page_fetcher.page_fetch_enabled():
-            for r in _enrichment_candidates(results)[:MAX_PAGE_FETCHES]:
-                extracted = page_fetcher.fetch_and_extract(r.url)
-                if not extracted:
-                    continue
-                text = (extracted.get("text") or "").strip()
-                if not text:
-                    continue
-                if not (r.snippet or "").strip() or len(text) > len(r.snippet):
-                    r.snippet = text[:3000]
-                title = (extracted.get("title") or "").strip()
-                if title and (
-                    not r.title
-                    or r.title.lower().startswith(
-                        ("perplexity citation", "tavily answer")
-                    )
-                ):
-                    r.title = title
-                if not r.source_kind:
-                    r.source_kind = extracted.get("source_kind")
-                if not r.author_handle:
-                    r.author_handle = extracted.get("author_handle")
-                if not r.published_at:
-                    r.published_at = extracted.get("published_at")
-                for row in run.sources_visited:
-                    if row.get("url") != r.url:
-                        continue
-                    if title:
-                        row["title"] = r.title
-                    if r.source_kind:
-                        row["source_kind"] = r.source_kind
-                    if r.author_handle:
-                        row["author_handle"] = r.author_handle
-                    if r.published_at:
-                        row["published_at"] = r.published_at
-                    break
 
         # Drop off-topic hits (e.g. citrus pages for a parent named 'Grapefruit').
         # Subject query keeps a fallback hit; recursed parents filter strictly.
@@ -685,70 +549,13 @@ class ResearchOrchestrator:
         results = gated
 
         # ── Hybrid extraction: LLM first, regex complement ─────────────
-        result_dicts = [r.to_dict() for r in results]
-        llm_done = False
-        seen_tuples: Set[Tuple[str, frozenset, str]] = set()
-        for c in run.lineage_claims:
-            seen_tuples.add(
-                _claim_dedupe_key(
-                    c.child, [c.parent_a, c.parent_b, *c.extra_parents], c.source_url
-                )
+        seen_tuples: Set[Tuple[str, frozenset, str]] = {
+            _claim_dedupe_key(
+                c.child, [c.parent_a, c.parent_b, *c.extra_parents], c.source_url
             )
-
-        if llm_configured():
-            llm_out = extract_with_llm(query, result_dicts)
-            if llm_out is not None:
-                # Spend first: every LLM pass costs tokens whether or not it
-                # yielded usable rows, so accrue before anything can skip it.
-                self._accrue_llm_usage(run, llm_out)
-            if llm_out and llm_out.used:
-                llm_claims: List[LineageClaim] = []
-                for row in llm_out.lineage:
-                    parents = [canonical_strain_name(p) for p in row["parents"]]
-                    llm_claims.append(
-                        LineageClaim(
-                            child=canonical_strain_name(row["child"]),
-                            parent_a=parents[0] if len(parents) > 0 else "",
-                            parent_b=parents[1] if len(parents) > 1 else "",
-                            extra_parents=list(parents[2:]),
-                            source_url=row["source_url"],
-                            source_title=row["source_title"],
-                            source_engine=row["source_engine"],
-                            snippet_excerpt=row["snippet_excerpt"],
-                            confidence=row["confidence"],
-                            parent_roles=row.get("parent_roles") or {},
-                        )
-                    )
-                self._ingest_claims(run, query, llm_claims, seen_tuples)
-                # Collect metadata for the subject strain.
-                if llm_out.metadata:
-                    slug = normalize_slug(query)
-                    # image_url is not metadata. A search hit's hero image is
-                    # the lead picture of whichever page matched the name.
-                    run.strain_meta[slug] = {
-                        k: v
-                        for k, v in llm_out.metadata.items()
-                        if k in ("summary", "strain_type", "thc_range", "breeder")
-                    }
-                llm_done = True
-                logger.info(
-                    "LLM extractor: %d claims for %r (%s)",
-                    len(llm_out.lineage), query, llm_out.model,
-                )
-
-        # Regex fallback / complement — still valuable for patterns the
-        # LLM missed, and always runs when no key is configured.
-        llm_urls = {
-            c["source_url"]
-            for c in (llm_out.lineage if llm_out and llm_out.used else [])
-        } if llm_done else set()
-
-        for r in results:
-            if r.url and llm_done and r.url in llm_urls:
-                # Don't double-extract from a source the LLM already mined.
-                continue
-            claims = extract_lineage(query, r.to_dict())
-            self._ingest_claims(run, query, claims, seen_tuples)
+            for c in run.lineage_claims
+        }
+        self._extract_results(run, query, results, seen_tuples, capture_meta=True)
 
         # Wikipedia full-article deep dive.
         cannabis_hints = (
@@ -855,45 +662,7 @@ class ResearchOrchestrator:
                     except OSError:
                         pass
 
-            # LLM first (it reads the whole fallback set), regex complement
-            # for any URL the LLM did not mine.
-            fallback_llm_urls: Set[str] = set()
-            if fallback_results and llm_configured():
-                fb_out = extract_with_llm(
-                    query, [r.to_dict() for r in fallback_results]
-                )
-                if fb_out is not None:
-                    self._accrue_llm_usage(run, fb_out)
-                if fb_out and fb_out.used:
-                    fb_claims: List[LineageClaim] = []
-                    for row in fb_out.lineage:
-                        parents = [
-                            canonical_strain_name(p) for p in row["parents"]
-                        ]
-                        fb_claims.append(
-                            LineageClaim(
-                                child=canonical_strain_name(row["child"]),
-                                parent_a=parents[0] if len(parents) > 0 else "",
-                                parent_b=parents[1] if len(parents) > 1 else "",
-                                extra_parents=list(parents[2:]),
-                                source_url=row["source_url"],
-                                source_title=row["source_title"],
-                                source_engine=row["source_engine"],
-                                snippet_excerpt=row["snippet_excerpt"],
-                                confidence=row["confidence"],
-                                parent_roles=row.get("parent_roles") or {},
-                            )
-                        )
-                    self._ingest_claims(run, query, fb_claims, seen_tuples)
-                    fallback_llm_urls = {
-                        r["source_url"] for r in fb_out.lineage
-                    }
-
-            for r in fallback_results:
-                if r.url and r.url in fallback_llm_urls:
-                    continue
-                claims = extract_lineage(query, r.to_dict())
-                self._ingest_claims(run, query, claims, seen_tuples)
+            self._extract_results(run, query, fallback_results, seen_tuples, capture_meta=False)
 
         # Recurse into discovered parents in deterministic discovery order,
         # de-duplicated and with junk names dropped.
@@ -919,6 +688,54 @@ class ResearchOrchestrator:
                 break
             self._nodes_visited.add(parent.lower())
             self._research(parent, depth=depth + 1, run=run)
+
+    def _extract_results(
+        self,
+        run: "ResearchRun",
+        query: str,
+        results: List[ProviderResult],
+        seen_tuples: Set[Tuple[str, frozenset, str]],
+        *,
+        capture_meta: bool,
+    ) -> None:
+        """Run LLM extraction first (when configured), then regex complement."""
+        if not results:
+            return
+        llm_urls: Set[str] = set()
+        if llm_configured():
+            llm_out = extract_with_llm(query, [r.to_dict() for r in results])
+            if llm_out is not None:
+                self._accrue_llm_usage(run, llm_out)
+            if llm_out and llm_out.used:
+                llm_claims = []
+                for row in llm_out.lineage:
+                    parents = [canonical_strain_name(p) for p in row["parents"]]
+                    llm_claims.append(
+                        LineageClaim(
+                            child=canonical_strain_name(row["child"]),
+                            parent_a=parents[0] if len(parents) > 0 else "",
+                            parent_b=parents[1] if len(parents) > 1 else "",
+                            extra_parents=list(parents[2:]),
+                            source_url=row["source_url"],
+                            source_title=row["source_title"],
+                            source_engine=row["source_engine"],
+                            snippet_excerpt=row["snippet_excerpt"],
+                            confidence=row["confidence"],
+                            parent_roles=row.get("parent_roles") or {},
+                        )
+                    )
+                self._ingest_claims(run, query, llm_claims, seen_tuples)
+                llm_urls = {r["source_url"] for r in llm_out.lineage}
+                if capture_meta and llm_out.metadata:
+                    run.strain_meta[normalize_slug(query)] = {
+                        k: v
+                        for k, v in llm_out.metadata.items()
+                        if k in ("summary", "strain_type", "thc_range", "breeder")
+                    }
+        for r in results:
+            if r.url and r.url in llm_urls:
+                continue
+            self._ingest_claims(run, query, extract_lineage(query, r.to_dict()), seen_tuples)
 
     # ------------------------------------------------------------------
     # LLM spend accounting

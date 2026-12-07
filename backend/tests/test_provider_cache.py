@@ -14,8 +14,8 @@ from src.ingestion.research.providers import (
     ProviderResult,
     WikipediaProvider,
     cached_search,
+    fetch_wikipedia_full,
 )
-from src.ingestion.research.wikipedia_full import fetch_wikipedia_full
 
 
 def _blob():
@@ -294,7 +294,7 @@ class TestProviderWrap:
             return "genetics = Blueberry × Haze"
 
         monkeypatch.setattr(
-            "src.ingestion.research.wikipedia_full._fetch_wikipedia_full_live",
+            "src.ingestion.research.providers._fetch_wikipedia_full_live",
             fake_live,
         )
         a = fetch_wikipedia_full("Blue Dream (cannabis)")

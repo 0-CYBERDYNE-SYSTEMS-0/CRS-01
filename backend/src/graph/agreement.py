@@ -247,3 +247,54 @@ def any_parent_sets_conflict(sets: Iterable[Iterable[str]]) -> bool:
             if parent_sets_conflict(frozen[i], frozen[j]):
                 return True
     return False
+
+
+# Curated cannabis primary-history domains (forums + lineage databases).
+CANNABIS_FORUM_DOMAINS: Tuple[str, ...] = (
+    "icmag.com", "overgrow.com", "thcfarmer.com", "rollitup.org",
+    "uk420.com", "mrnice.nl", "breedbay.co.uk", "beanbasement.nl",
+    "phenohunter.org", "420magazine.com", "opengrow.com",
+)
+CANNABIS_LINEAGE_DB_DOMAINS: Tuple[str, ...] = ("seedfinder.eu",)
+
+
+def _host_matches(host: str, domains: Tuple[str, ...]) -> bool:
+    h = (host or "").lower().strip(".")
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
+def classify_source_kind(url: str, engine: str = "") -> str:
+    """Classify a source URL into wiki, forum_archive, forum_thread,
+    lineage_db, archive_text, synthesized, or web."""
+    raw = (url or "").strip()
+    if not raw:
+        return "web"
+    if is_synthesized_url(raw):
+        return "synthesized"
+    unwrapped = unwrap_archive_url(raw)
+    archived = parse_wayback_url(raw) is not None or unwrapped != raw
+    try:
+        parts = urlparse(unwrapped)
+    except ValueError:
+        parts = None
+    host = ((parts.hostname or "") if parts is not None else "").lower()
+    path = (parts.path or "") if parts is not None else ""
+
+    if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
+        return "wiki"
+    if host == "archive.org" or host.endswith(".archive.org"):
+        if path.startswith(("/details/", "/stream/", "/metadata/")) or path in (
+            "/details", "/stream", "/metadata",
+        ):
+            return "archive_text"
+    forum = _host_matches(host, CANNABIS_FORUM_DOMAINS)
+    lineage = _host_matches(host, CANNABIS_LINEAGE_DB_DOMAINS)
+    if archived and forum:
+        return "forum_archive"
+    if forum:
+        return "forum_thread"
+    if lineage:
+        return "lineage_db"
+    if archived:
+        return "archive_text"
+    return "web"
