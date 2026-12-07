@@ -10,10 +10,8 @@ import type {
   EvidenceResponse,
   ConflictsResponse,
   StageInfo,
-  GraphStats,
   StrainNodeResponse,
   QuarantineResponse,
-  ResearchRunsResponse,
 } from "./types";
 
 // Same-origin by default: next.config.ts rewrites /api/v1/* and /health to
@@ -323,16 +321,6 @@ export async function searchStrains(
 }
 
 // ---------------------------------------------------------------------------
-// Knowledge-base stats — powers the Dashboard overview tab
-// ---------------------------------------------------------------------------
-
-export async function fetchGraphStats(): Promise<GraphStats> {
-  const res = await fetch(`${API_BASE}/graph/stats`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`Graph stats failed: ${res.status}`);
-  return res.json();
-}
-
-// ---------------------------------------------------------------------------
 // Deep research — fan out across providers, extract lineage, return graph
 // ---------------------------------------------------------------------------
 
@@ -412,31 +400,4 @@ export async function fetchResearchByStrain(
     throw new Error(`Research by-strain failed: ${res.status}`);
   }
   return res.json();
-}
-
-export async function fetchResearchRuns(
-  limit: number = 20
-): Promise<ResearchRunsResponse> {
-  const res = await fetch(`${API_BASE}/research/runs?limit=${limit}`, {
-    cache: "no-store",
-  });
-  if (!res.ok) throw new Error(`Research runs fetch failed: ${res.status}`);
-  const d = await res.json();
-  // Backend returns snake_case; normalize to camelCase for the frontend.
-  return {
-    total: d.total ?? 0,
-    runs: (Array.isArray(d.runs) ? d.runs : []).map(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (r: any) => ({
-        id: r.id ?? "",
-        query: r.query ?? "",
-        startedAt: r.started_at ?? 0,
-        completedAt: r.completed_at ?? 0,
-        providersUsed: Array.isArray(r.providers_used) ? r.providers_used : [],
-        sourcesCount: r.sources_count ?? 0,
-        claimsCount: r.claims_count ?? 0,
-        error: r.error ?? null,
-      })
-    ),
-  };
 }

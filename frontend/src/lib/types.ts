@@ -151,35 +151,6 @@ export interface NeighborhoodResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Knowledge-base stats (GET /api/v1/graph/stats) — the Dashboard overview
-// ---------------------------------------------------------------------------
-
-export interface GraphStats {
-  total_nodes: number;
-  total_edges: number;
-  total_sources: number;
-  total_claims: number;
-  research_runs: number;
-  node_types: Record<string, number>;
-  trust_distribution: Record<string, number>;
-  pending_parent_observations?: number;
-  llm_spend?: {
-    calls: number;
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-  };
-  provider_cache?: {
-    hits: number;
-    misses: number;
-    stores: number;
-    entries: number;
-    hit_rate: number | null;
-    ttl_seconds: number;
-  };
-}
-
-// ---------------------------------------------------------------------------
 // Evidence & conflict drill-down (GET /api/v1/graph/strains/{slug}/evidence
 // and /conflicts) — the raw rows behind every derived verdict
 // ---------------------------------------------------------------------------
@@ -301,26 +272,6 @@ export interface QuarantineResponse {
     sourceCount: number;
     domainCount: number;
   };
-}
-
-// ---------------------------------------------------------------------------
-// Research run history (GET /research/runs) — read path for research_runs
-// ---------------------------------------------------------------------------
-
-export interface ResearchRunSummary {
-  id: string;
-  query: string;
-  startedAt: number;
-  completedAt: number;
-  providersUsed: string[];
-  sourcesCount: number;
-  claimsCount: number;
-  error: string | null;
-}
-
-export interface ResearchRunsResponse {
-  runs: ResearchRunSummary[];
-  total: number;
 }
 
 // ---------------------------------------------------------------------------

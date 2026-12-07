@@ -50,12 +50,9 @@ const TIERS: Array<{ name: string; hex: string; rule: string }> = [
 export default function MethodologyDrawer({
   open,
   onClose,
-  onReplayTour,
 }: {
   open: boolean;
   onClose: () => void;
-  /** Optional: closes the drawer and starts the quick tour at step 1. */
-  onReplayTour?: () => void;
 }) {
   // Esc closes the drawer.
   useEffect(() => {
@@ -186,32 +183,6 @@ export default function MethodologyDrawer({
             </p>
           </div>
         </div>
-
-        {onReplayTour && (
-          <div
-            className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3"
-            style={{ borderColor: DRAWER_BORDER }}
-          >
-            <span
-              className="text-[10px] leading-snug"
-              style={{ color: TEXT_FAINT, fontFamily: SANS }}
-            >
-              New here?
-            </span>
-            <button
-              type="button"
-              onClick={onReplayTour}
-              className="cursor-pointer rounded-md border px-2.5 py-1 text-[10px] uppercase tracking-[0.1em]"
-              style={{
-                color: TEXT_MUTED,
-                borderColor: DRAWER_BORDER,
-                background: "transparent",
-              }}
-            >
-              Replay quick tour
-            </button>
-          </div>
-        )}
       </aside>
     </div>
   );

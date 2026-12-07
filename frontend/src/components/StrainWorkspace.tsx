@@ -17,15 +17,12 @@ import {
 import GraphCanvas from "@/components/GraphCanvas";
 import NodeDetailCard from "@/components/NodeDetailCard";
 import ReportView from "@/components/ReportView";
-import SourcesView from "@/components/SourcesView";
 import ResearchingPanel from "@/components/ResearchingPanel";
 import SearchAutocomplete from "@/components/SearchAutocomplete";
 import SuggestionChips from "@/components/SuggestionChips";
 import EmptyState from "@/components/EmptyState";
 import ViewSwitcher, { type CanvasView } from "@/components/ViewSwitcher";
-import DashboardView from "@/components/DashboardView";
 import MethodologyDrawer from "@/components/MethodologyDrawer";
-import OnboardingTour, { hasSeenTour } from "@/components/OnboardingTour";
 import SubjectRail from "@/components/SubjectRail";
 import type {
   HealthStatus,
@@ -89,26 +86,13 @@ function WorkspaceInner() {
     NeighborhoodSuggestion[] | null
   >(null);
 
-  // ── Active view tab (Graph · Report · Sources · Dashboard) ────────
-  // Initialized from ?view= so each showcase view has a shareable URL.
+  // ── Active view tab (Graph · Dossier) ────────────────────────────
   const [view, setView] = useState<CanvasView>(() => {
-    const v = searchParams.get("view");
-    return v === "report" || v === "sources" || v === "dashboard" ? v : "graph";
+    return searchParams.get("view") === "report" ? "report" : "graph";
   });
 
   // ── Methodology drawer (the "?" beside the view tabs) ──────────────
   const [methodologyOpen, setMethodologyOpen] = useState(false);
-
-  // ── First-run quick tour ────────────────────────────────────────
-  // The seen-flag lives in localStorage, so it can only be read AFTER mount:
-  // reading it during render would make the server and the first client
-  // render disagree (hydration mismatch). First-time visitors get the card;
-  // everyone else never renders it at all.
-  const [tourOpen, setTourOpen] = useState(false);
-  const [tourStep, setTourStep] = useState(0);
-  useEffect(() => {
-    if (!hasSeenTour()) setTourOpen(true);
-  }, []);
 
   // Phone sheet for the strain rail. Desktop keeps the rail in the column;
   // below md the same body opens from the peek bar (and on node select).
@@ -592,21 +576,6 @@ function WorkspaceInner() {
         >
           ?
         </button>
-        <button
-          type="button"
-          onClick={() => setView(view === "dashboard" ? "graph" : "dashboard")}
-          aria-pressed={view === "dashboard"}
-          aria-label="Dashboard — graph totals, not a strain page"
-          title="Dashboard — graph totals, not a strain page"
-          className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[11px] uppercase tracking-[0.08em] transition-colors ${
-            view === "dashboard"
-              ? "border-[var(--accent)] bg-[var(--accent)] text-[#0C120E]"
-              : "border-[var(--border)] bg-transparent text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <span aria-hidden>◫</span>
-          <span className="hidden sm:inline">Stats</span>
-        </button>
       </div>
       <div className="flex items-center gap-4">
         {researching && (
@@ -737,56 +706,12 @@ function WorkspaceInner() {
             onGoToGraph={() => setView("graph")}
           />
         ))}
-
-      {view === "sources" &&
-        (neighborhood ? (
-          <SourcesView response={neighborhood} />
-        ) : neighborhoodOutage ? (
-          <ServiceUnavailableState
-            message={neighborhoodOutage}
-            onRetry={handleRetry}
-          />
-        ) : researchError ? (
-          <ServiceUnavailableState
-            message={researchError}
-            onRetry={handleResearchClick}
-          />
-        ) : (
-          <NoStrainState
-            what="source trail"
-            strain={activeStrain}
-            loading={neighborhoodLoading || researching}
-            onGoToGraph={() => setView("graph")}
-          />
-        ))}
-
-      {view === "dashboard" && <DashboardView />}
     </main>
 
     <MethodologyDrawer
       open={methodologyOpen}
       onClose={() => setMethodologyOpen(false)}
-      onReplayTour={() => {
-        setMethodologyOpen(false);
-        setTourStep(0);
-        setTourOpen(true);
-      }}
     />
-
-    {/* Non-blocking first-run card. Hidden while the strain rail sheet or the
-        methodology drawer is open, while preserving step progress across
-        temporary hide; positioned clear of the mobile RailPeek bar. */}
-    {tourOpen && !railSheetOpen && !methodologyOpen && (
-      <OnboardingTour
-        step={tourStep}
-        onStepChange={setTourStep}
-        offsetForPeek={showRailPeek}
-        onClose={() => {
-          setTourOpen(false);
-          setTourStep(0);
-        }}
-      />
-    )}
     </div>
   );
 }
