@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ..ledger import ledger_path
 from ...graph.agreement import any_parent_sets_conflict, independent_domains
 from ...graph.kb import canonical_display_name, normalize_slug
-from . import decision_engine, page_fetcher
+from . import page_fetcher
 from .providers import (
     PRIMARY_HISTORY_DOMAINS,
     ProviderResult,
@@ -142,15 +142,6 @@ class ResearchRun:
     llm_usage: Dict[str, Any] = field(default_factory=dict)
     # Provider-cache hits/misses for this run (HTTP skipped vs live fetch).
     cache_usage: Dict[str, Any] = field(default_factory=dict)
-    # System One advisory pass (Issue #9): echo clusters across registrable
-    # domains. Shading/ordering only — never a trust signal.
-    echo_clusters: List[Dict[str, Any]] = field(default_factory=list)
-    echo_urls: List[str] = field(default_factory=list)
-    # URL → observed page text (provider snippet / claim excerpt). Internal
-    # only — deliberately NOT serialized in ``to_dict``: the echo detector
-    # needs the body text, while ``sources_visited`` stays a lean
-    # title/url/engine row for the API payload.
-    source_text: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -170,8 +161,6 @@ class ResearchRun:
             "error": self.error,
             "llm_usage": self.llm_usage,
             "cache_usage": self.cache_usage,
-            "echo_clusters": self.echo_clusters,
-            "echo_urls": self.echo_urls,
         }
 
 
@@ -390,67 +379,6 @@ class ResearchOrchestrator:
             "misses": max(0, after.get("misses", 0) - before.get("misses", 0)),
         }
 
-    def _annotate_system_one(self, run: "ResearchRun") -> None:
-        """Attach System One's advisory verdicts to a finished run (in place).
-
-        Echo clusters → claim grades → source triage, in that order (grades
-        want the echo verdicts). Wrapped so a decision-engine failure can
-        never fail the research run: the deterministic fallbacks inside
-        decision_engine are already total, and this guard covers the rest.
-        Advisory means advisory — nothing here changes what gets written,
-        and nothing here touches claim_tier().
-        """
-        try:
-            # Echo detection must see the page text, not just the row title:
-            # two sites scraping one body are an echo even when they retitle
-            # it, and two sites sharing a generic title are NOT when their
-            # bodies differ. Build the snippets from what was actually
-            # observed (provider snippet + extractor excerpt), keyed by URL.
-            text_by_url = dict(run.source_text)
-            for c in run.lineage_claims:
-                excerpt = (c.snippet_excerpt or "").strip()
-                if c.source_url and excerpt and len(excerpt) > len(
-                    text_by_url.get(c.source_url, "")
-                ):
-                    # Keep the LONGEST observed body for the URL: a short
-                    # extracted excerpt must never clobber a longer page
-                    # snippet, or copied bodies stop looking like echoes.
-                    text_by_url[c.source_url] = excerpt
-            echo_items = [
-                {**row, "snippet": text_by_url.get(row.get("url") or "", "")}
-                for row in run.sources_visited
-            ]
-            clusters = decision_engine.detect_echo_urls(echo_items)
-            run.echo_clusters = clusters
-            echo_urls = decision_engine.echo_url_set(clusters)
-            run.echo_urls = sorted(echo_urls)
-            for row in run.sources_visited:
-                if row.get("url") in echo_urls:
-                    row["echo_flag"] = True
-
-            decision_engine.evaluate_claims(
-                run.lineage_claims,
-                sources=run.sources_visited,
-                echo_urls=echo_urls,
-            )
-
-            triage = decision_engine.triage_sources(
-                echo_items, subject=run.query
-            )
-            by_url = {t.get("url"): t for t in triage if t.get("url")}
-            for row in run.sources_visited:
-                verdict = by_url.get(row.get("url"))
-                if not verdict:
-                    continue
-                row["triage"] = {
-                    "keep": verdict["keep"],
-                    "score": verdict["score"],
-                    "reason": verdict["reason"],
-                    "decision_model": verdict["decision_model"],
-                }
-        except Exception:  # noqa: BLE001 — advisory only, never fatal
-            logger.debug("System One annotation failed", exc_info=True)
-
     def run(self, query: str) -> ResearchRun:
         from .provider_cache import counters as cache_counters
 
@@ -478,11 +406,6 @@ class ResearchOrchestrator:
             run.raw_dir = str(raw_dir)
 
             self._research(query, depth=0, run=run)
-
-            # System One advisory pass — echo clusters, claim grades, and
-            # source triage. Purely annotative: it never removes a source,
-            # never gates a write, and never reaches the tier rules below.
-            self._annotate_system_one(run)
 
             # Build consensus + disagreement map.
             cons = consensus_for(run.lineage_claims)
@@ -763,12 +686,6 @@ class ResearchOrchestrator:
 
         # ── Hybrid extraction: LLM first, regex complement ─────────────
         result_dicts = [r.to_dict() for r in results]
-        # Text actually observed per URL — the echo detector's input (see
-        # _annotate_system_one). Deliberately off the serialized payload.
-        for d in result_dicts:
-            url = (d.get("url") or "").strip()
-            if url:
-                run.source_text[url] = (d.get("snippet") or "").strip()
         llm_done = False
         seen_tuples: Set[Tuple[str, frozenset, str]] = set()
         for c in run.lineage_claims:
@@ -978,19 +895,8 @@ class ResearchOrchestrator:
                 claims = extract_lineage(query, r.to_dict())
                 self._ingest_claims(run, query, claims, seen_tuples)
 
-        # Recurse into discovered parents.
-        #
-        # Deterministic hygiene only: an extracted "parent" that is a
-        # lineage-sentence word ("cross", "genetics", …) is dropped — that
-        # is the extractor's own contract, not a model judgement. System One
-        # may then ORDER the queue by advisory signal, but it must NEVER
-        # veto a real parent: skipping one would stop it from being
-        # researched and materialized, silently changing edges and tiers.
-        # Deterministic recursion order: parents in the order the extractor
-        # discovered them, de-duplicated, junk names dropped. System One
-        # advisory scores must NEVER reorder or veto recursion, because DFS
-        # shares the global max_nodes budget and reordering could crowd out
-        # a real parent and alter materialized nodes/tiers (SPEC §3.3).
+        # Recurse into discovered parents in deterministic discovery order,
+        # de-duplicated and with junk names dropped.
         candidates: List[str] = []
         seen_parents: Set[str] = set()
         for c in run.lineage_claims:

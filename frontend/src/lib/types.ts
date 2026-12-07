@@ -13,95 +13,6 @@ export type TrustTier =
   | "CONTRADICTED";
 
 // ---------------------------------------------------------------------------
-// System One advisory verdicts (Issue #9)
-//
-// A pluggable decision engine shades and orders the raw evidence: a signal
-// grade, a relation class, an echo (syndicated-copy) flag, and a conflict
-// category. These are ADVISORY — they never outrank a trust tier, never gate
-// a KB write, and are absent (null) whenever no engine ran. Absent means
-// absent: callers must omit the chip rather than invent a verdict.
-// ---------------------------------------------------------------------------
-
-export type SignalGrade = "A" | "B" | "C" | "NOISE";
-
-export type RelationClass =
-  | "direct_parentage"
-  | "derived_parentage"
-  | "lineage_reference"
-  | "speculative"
-  | "negated";
-
-export type ConflictClass =
-  | "source_error"
-  | "temporal_supersession"
-  | "regional_variant"
-  | "unresolved_genuine";
-
-const SIGNAL_GRADE_LABELS: Record<SignalGrade, string> = {
-  A: "Signal A",
-  B: "Signal B",
-  C: "Signal C",
-  NOISE: "Noise",
-};
-
-const RELATION_CLASS_LABELS: Record<RelationClass, string> = {
-  direct_parentage: "Direct cross",
-  derived_parentage: "Derived",
-  lineage_reference: "Lineage mention",
-  speculative: "Speculative",
-  negated: "Negated",
-};
-
-const CONFLICT_CLASS_LABELS: Record<ConflictClass, string> = {
-  source_error: "Source error",
-  temporal_supersession: "Superseded over time",
-  regional_variant: "Regional variant",
-  unresolved_genuine: "Unresolved",
-};
-
-/** Reader-facing label for a signal grade; null for absent/unknown grades so
- * callers omit the chip rather than assert a verdict that was never made. */
-export function getSignalGradeLabel(grade?: string | null): string | null {
-  if (!grade) return null;
-  return SIGNAL_GRADE_LABELS[grade as SignalGrade] ?? null;
-}
-
-export function getRelationClassLabel(cls?: string | null): string | null {
-  if (!cls) return null;
-  return RELATION_CLASS_LABELS[cls as RelationClass] ?? null;
-}
-
-export function getConflictClassLabel(cls?: string | null): string | null {
-  if (!cls) return null;
-  return CONFLICT_CLASS_LABELS[cls as ConflictClass] ?? null;
-}
-
-/** NOISE is the one grade that may be folded by default in list views — an
- * echoed, negated, or unsupported assertion. Display ordering only; the raw
- * row is always reachable, one click away. */
-export function isNoiseGrade(grade?: string | null): boolean {
-  return grade === "NOISE";
-}
-
-/** Sort weight for a signal grade (A best → NOISE worst). Mirrors the
- * backend's grade ordering; unknown/absent grades sort last and are never
- * promoted above an observed one. Display ordering only. */
-export function signalGradeRank(grade?: string | null): number {
-  switch (grade) {
-    case "A":
-      return 0;
-    case "B":
-      return 1;
-    case "C":
-      return 2;
-    case "NOISE":
-      return 3;
-    default:
-      return 4;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Source kinds — how a source was observed (mirrors the backend's
 // page_fetcher.classify_source_kind). Provenance only: a kind never implies a
 // trust tier, and nothing here is fabricated when the field is absent.
@@ -185,13 +96,6 @@ export interface NeighborhoodNode {
     // Archived copy of the source URL; null means exactly "no capture on
     // record", never "we didn't check".
     wayback_url?: string | null;
-    // System One advisory verdicts (Issue #9) for this assertion. Null when
-    // no decision engine ran. Shading and ordering only — never a tier.
-    signal_score?: number | null;
-    signal_grade?: SignalGrade | string | null;
-    relation_class?: RelationClass | string | null;
-    decision_model?: string | null;
-    echo_flag?: boolean | null;
     // Provenance of a mined summary (verbatim lead of one source snippet).
     // Null for LLM/human-written text — attribution exists only when the
     // words were mined from raw evidence.
@@ -291,17 +195,10 @@ export interface EvidenceObservation {
   /** Captured Wayback copy of the source, when archive.org had one.
    * Absent/NULL means exactly "no capture on record". */
   waybackUrl?: string | null;
-  /** Source provenance (Phase B) — absent/null when unobserved. */
+  /** Source provenance — absent/null when unobserved. */
   sourceKind?: SourceKind | string | null;
   authorHandle?: string | null;
   publishedAt?: string | null;
-  /** System One advisory verdicts (Issue #9) — absent/null when no engine
-   * ran. Shading only; never a tier. */
-  signalScore?: number | null;
-  signalGrade?: SignalGrade | string | null;
-  relationClass?: RelationClass | string | null;
-  decisionModel?: string | null;
-  echoFlag?: boolean | null;
 }
 
 /** The edge aggregate plus EVERY non-quarantined observation for a parent. */
@@ -329,12 +226,6 @@ export interface ConflictSource {
   title: string;
   engine: string;
   observedAt: number;
-  /** System One advisory verdicts (Issue #9) for this observation. */
-  signalScore?: number | null;
-  signalGrade?: SignalGrade | string | null;
-  relationClass?: RelationClass | string | null;
-  decisionModel?: string | null;
-  echoFlag?: boolean | null;
 }
 
 /** One asserted parent-set ("GSC × OG Kush") and the sources asserting it. */
@@ -350,12 +241,6 @@ export interface StrainConflict {
   childName: string;
   summary: string;
   tuples: ConflictTuple[];
-  /** Advisory conflict category (Issue #9) — how the engine read the
-   * disagreement (one side echoed, superseded, a regional variant, or a
-   * genuine unresolved split). Null when no engine ran. */
-  conflictClass?: ConflictClass | string | null;
-  conflictRationale?: string | null;
-  decisionModel?: string | null;
 }
 
 export interface ConflictsResponse {
@@ -469,12 +354,6 @@ export interface LineageClaim {
   /** Backend-computed tier — the server is the only tier authority.
    * Missing means "not yet derived"; the frontend then shows ANECDOTAL. */
   tier?: TrustTier;
-  /** System One advisory verdicts (Issue #9) — nullable, advisory only. */
-  signal_score?: number | null;
-  signal_grade?: SignalGrade | string | null;
-  relation_class?: RelationClass | string | null;
-  decision_model?: string | null;
-  echo_flag?: boolean | null;
 }
 
 // ---------------------------------------------------------------------------

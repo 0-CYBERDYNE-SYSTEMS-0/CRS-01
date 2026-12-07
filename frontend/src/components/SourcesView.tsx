@@ -4,15 +4,11 @@ import { useEffect, useState } from "react";
 
 import {
   TRUST_TIER_META,
-  getRelationClassLabel,
-  getSignalGradeLabel,
   getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
-  isNoiseGrade,
   isPrimaryHistorySource,
   isSafeHttpUrl,
-  signalGradeRank,
   type TrustTier,
   type NeighborhoodResponse,
 } from "@/lib/types";
@@ -52,11 +48,6 @@ const FILTER_LABELS: Record<Exclude<FilterBucket, "all">, string> = {
   web: "Web & Wiki",
 };
 
-// Display-only ordering for the source list. "evidence" favours primary
-// history sources; "signal" sorts by the System One advisory grade. Neither
-// mode touches a trust tier — both are presentation of the same raw rows.
-type SortMode = "evidence" | "signal";
-
 export default function SourcesView({
   response,
 }: {
@@ -94,65 +85,31 @@ export default function SourcesView({
   );
   const showFilters = bucketsPresent.length >= 2;
 
-  // The selected bucket is bound to the viewed strain: switching strains
-  // resets to "All". Deriving it during render (rather than in an effect)
-  // means a stale bucket can never paint, not even for one frame. The sort
-  // mode and the noise fold reset with it.
   const [viewState, setViewState] = useState<{
     slug: string;
     bucket: FilterBucket;
-    mode: SortMode;
-    showNoise: boolean;
-  }>({ slug: response.slug, bucket: "all", mode: "evidence", showNoise: false });
+  }>({ slug: response.slug, bucket: "all" });
   useEffect(() => {
-    setViewState({ slug: response.slug, bucket: "all", mode: "evidence", showNoise: false });
+    setViewState({ slug: response.slug, bucket: "all" });
   }, [response.slug]);
   const view =
     viewState.slug === response.slug
       ? viewState
-      : {
-          slug: response.slug,
-          bucket: "all" as FilterBucket,
-          mode: "evidence" as SortMode,
-          showNoise: false,
-        };
+      : { slug: response.slug, bucket: "all" as FilterBucket };
   const selectedBucket: FilterBucket = view.bucket;
   const setBucket = (next: FilterBucket) => setViewState({ ...view, bucket: next });
-  const setMode = (next: SortMode) => setViewState({ ...view, mode: next });
-  const setShowNoise = (next: boolean) => setViewState({ ...view, showNoise: next });
 
-  // Belt and braces: a hidden bar, or a bucket holding nothing for the
-  // current response, can never strand the reader on an empty list.
   const effectiveBucket: FilterBucket =
     showFilters && (selectedBucket === "all" || bucketCounts[selectedBucket] > 0)
       ? selectedBucket
       : "all";
 
-  // Primary history sources (forums/archives/lineage DBs) sort gently ahead
-  // of generic web hits within "All"; ties break by confidence desc, then id.
-  // Purely display ordering — trust tiers are untouched.
-  //
-  // System One (Issue #9) is likewise display-only: the signal sort reorders
-  // by advisory grade, and NOISE-grade rows are folded behind an explicit,
-  // counted toggle (the raw evidence is always one click from visible).
-  const noiseCount = claimNodes.filter((c) =>
-    isNoiseGrade(c.data.signal_grade as string)
-  ).length;
-  const hasSignal = claimNodes.some((c) => !!c.data.signal_grade);
-
   const visibleClaims = claimNodes
     .filter((c) => effectiveBucket === "all" || bucketOf(c.data.source_kind) === effectiveBucket)
-    .filter((c) => view.showNoise || !isNoiseGrade(c.data.signal_grade as string))
     .sort((a, b) => {
-      if (view.mode === "signal") {
-        const ga = signalGradeRank(a.data.signal_grade as string);
-        const gb = signalGradeRank(b.data.signal_grade as string);
-        if (ga !== gb) return ga - gb;
-      } else {
-        const ra = isPrimaryHistorySource(a.data.source_kind as string) ? 0 : 1;
-        const rb = isPrimaryHistorySource(b.data.source_kind as string) ? 0 : 1;
-        if (ra !== rb) return ra - rb;
-      }
+      const ra = isPrimaryHistorySource(a.data.source_kind as string) ? 0 : 1;
+      const rb = isPrimaryHistorySource(b.data.source_kind as string) ? 0 : 1;
+      if (ra !== rb) return ra - rb;
       const ca = a.data.confidence ?? 0;
       const cb = b.data.confidence ?? 0;
       if (cb !== ca) return cb - ca;
@@ -222,60 +179,6 @@ export default function SourcesView({
           </div>
         )}
 
-        {(hasSignal || noiseCount > 0) && (
-          <div className="mb-5 flex flex-wrap items-center gap-x-4 gap-y-2">
-            {hasSignal && (
-              <div
-                className="flex items-center gap-2"
-                role="group"
-                aria-label="Order sources"
-              >
-                <span className="text-[9px] uppercase tracking-[0.14em]" style={{ color: TEXT_FAINT, fontFamily: SANS }}>
-                  Order
-                </span>
-                {([
-                  ["evidence", "Evidence"],
-                  ["signal", "Signal grade"],
-                ] as Array<[SortMode, string]>).map(([mode, label]) => {
-                  const active = view.mode === mode;
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setMode(mode)}
-                      aria-pressed={active}
-                      title="Advisory ordering only — never a trust signal"
-                      className="cursor-pointer rounded-full border px-3 py-1 text-[9.5px] uppercase tracking-[0.1em] transition-opacity hover:opacity-90"
-                      style={{
-                        color: active ? TEXT_PRIMARY : TEXT_MUTED,
-                        borderColor: active ? ACCENT : BORDER,
-                        background: active ? "rgba(31,58,47,0.9)" : "transparent",
-                        fontFamily: SANS,
-                      }}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {noiseCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowNoise(!view.showNoise)}
-                aria-pressed={view.showNoise}
-                title="Low-signal rows (echoed, negated, or unsupported) are folded, never deleted"
-                className="cursor-pointer text-[9.5px] uppercase tracking-[0.1em] underline underline-offset-2 transition-opacity hover:opacity-80"
-                style={{ color: TEXT_MUTED, background: "none", border: "none", padding: 0, fontFamily: SANS }}
-              >
-                {view.showNoise
-                  ? `Hide ${noiseCount} noise-flagged`
-                  : `${noiseCount} noise-flagged hidden — show`}
-              </button>
-            )}
-          </div>
-        )}
-
         {claimNodes.length === 0 && (
           <div style={{ color: TEXT_FAINT, fontSize: 14, fontFamily: SERIF }}>
             No sourced claims recorded for this strain yet.
@@ -294,9 +197,6 @@ export default function SourcesView({
             const authorHandle = (c.data.author_handle as string) || null;
             const publishedAt = (c.data.published_at as string) || null;
             const primaryHistory = isPrimaryHistorySource(sourceKind);
-            const gradeLabel = getSignalGradeLabel(c.data.signal_grade as string);
-            const relationLabel = getRelationClassLabel(c.data.relation_class as string);
-            const echoed = c.data.echo_flag === true;
             return (
               <article
                 key={c.id}
@@ -329,37 +229,6 @@ export default function SourcesView({
                     {(c.data.type as string) || "LINEAGE"} ·{" "}
                     <span className="tabular-nums">{Math.round((c.data.confidence ?? 0.5) * 100)}%</span>
                   </span>
-                  {gradeLabel && (
-                    <span
-                      className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
-                      style={{
-                        color: isNoiseGrade(c.data.signal_grade as string) ? TEXT_FAINT : TEXT_MUTED,
-                        borderColor: BORDER,
-                        fontFamily: SANS,
-                      }}
-                      title="Advisory signal grade from the decision engine — never a trust tier"
-                    >
-                      {gradeLabel}
-                    </span>
-                  )}
-                  {relationLabel && (
-                    <span
-                      className="text-[9px] italic"
-                      style={{ color: TEXT_FAINT, fontFamily: SERIF }}
-                      title="Advisory relation class"
-                    >
-                      {relationLabel}
-                    </span>
-                  )}
-                  {echoed && (
-                    <span
-                      className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
-                      style={{ color: TEXT_FAINT, borderColor: BORDER, fontFamily: SANS }}
-                      title="This text closely duplicates another source's — syndicated copy"
-                    >
-                      Echoed
-                    </span>
-                  )}
                 </div>
                 {(authorHandle || publishedAt) && (
                   <div className="mb-2.5 text-[9.5px]" style={{ color: TEXT_FAINT, fontFamily: SANS }}>
