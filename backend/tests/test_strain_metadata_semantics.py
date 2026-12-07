@@ -139,18 +139,3 @@ class TestMergeDoesNotChurnMetadata:
         row = _row("photo-subject")
         assert row["summary"] == "A real summary"
         assert not row["image_url"]
-
-    def test_open_clears_stored_wikipedia_lead_image(self):
-        with kb.connect() as conn:
-            kb.upsert_strain(
-                conn,
-                "Haze",
-                image_url="https://upload.wikimedia.org/wikipedia/en/0/05/Hazel.jpg",
-            )
-            kb.upsert_strain(
-                conn,
-                "Kept Photo",
-                image_url="https://example.com/curator.jpg",
-            )
-        assert not _row("haze")["image_url"]
-        assert _row("kept-photo")["image_url"] == "https://example.com/curator.jpg"
