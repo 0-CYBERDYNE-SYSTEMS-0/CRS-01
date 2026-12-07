@@ -1,23 +1,21 @@
 """LLM-backed lineage extraction.
 
-When an API key is configured (``OPENAI_API_KEY`` preferred so any
-OpenAI-compatible endpoint works — OpenAI, OpenRouter, Ollama, … — with
-``PERPLEXITY_API_KEY`` as the fallback), this module asks an LLM to read
-the gathered search results and return strict JSON lineage claims with
-source-index anchoring so every claim stays attributable.
+Speaks a single OpenAI-compatible ``/chat/completions`` interface configured by
+three environment variables:
 
-Every claim additionally passes deterministic textual anchoring against
-the cited source's ``title + snippet`` before it is kept: a parent name
-that does not actually appear in the cited text, or evidence that is not
-grounded in it, is dropped. Provenance is non-negotiable.
+  * ``CRS_LLM_BASE_URL`` (default ``https://api.openai.com/v1``, or
+    ``https://openrouter.ai/api/v1`` when only ``OPENROUTER_API_KEY`` is set)
+  * ``CRS_LLM_API_KEY`` (falls back to ``OPENAI_API_KEY`` then ``OPENROUTER_API_KEY``;
+    optional for local endpoints like Ollama/vLLM on localhost)
+  * ``CRS_LLM_MODEL`` (default ``gpt-4o-mini``)
 
-Without any key the extractor is skipped and callers fall back to
-the regex extractor. Nothing here is allowed to raise.
+Every claim passes deterministic textual anchoring against the cited source's
+``title + snippet`` before it is kept: a parent name that does not appear in
+the cited text, or evidence that is not grounded in it, is dropped. Provenance
+is non-negotiable.
 
-Provider order:
-  1. OpenAI-compatible (GPT-4o-mini or CRS_LLM_MODEL) — if OPENAI_API_KEY is set
-  2. Perplexity (sonar models) — if OPENAI_API_KEY is empty and
-     PERPLEXITY_API_KEY is set
+Without a configured endpoint the extractor is skipped and callers fall back
+to deterministic pattern extraction. Nothing here is allowed to raise.
 """
 from __future__ import annotations
 
@@ -26,11 +24,10 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
-
-from . import providers
 
 logger = logging.getLogger(__name__)
 
@@ -69,40 +66,36 @@ class LLMExtraction:
         return bool(self.lineage) or bool(self.metadata)
 
 
-def llm_configured() -> bool:
-    return bool(
-        os.environ.get("OPENAI_API_KEY", "").strip()
-        or os.environ.get("PERPLEXITY_API_KEY", "").strip()
-    )
+def _is_local_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".ts.net")
 
 
 def _provider_config() -> tuple[str, str, str]:
-    """Return (base_url, api_key, model).
-
-    Prefers an OpenAI-compatible endpoint when ``OPENAI_API_KEY`` is set
-    (works with OpenAI, OpenRouter, Ollama, … via ``CRS_LLM_BASE_URL`` and
-    ``CRS_LLM_MODEL``, and supports JSON mode). Falls back to Perplexity
-    ``sonar`` only when the OpenAI key is absent.
-    """
+    """Return ``(base_url, api_key, model)`` for the OpenAI-compatible endpoint."""
+    crs_key = os.environ.get("CRS_LLM_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if openai_key:
-        return (
-            os.environ.get("CRS_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-            openai_key,
-            os.environ.get("CRS_LLM_MODEL", "gpt-4o-mini"),
-        )
-    pplx_key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
-    if pplx_key:
-        model = os.environ.get("CRS_LLM_MODEL", "sonar").strip()
-        # Perplexity only accepts sonar-family models.
-        if not model.startswith("sonar"):
-            model = "sonar"
-        return ("https://api.perplexity.ai", pplx_key, model)
-    return (
-        os.environ.get("CRS_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
-        "",
-        os.environ.get("CRS_LLM_MODEL", "gpt-4o-mini"),
-    )
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    api_key = crs_key or openai_key or openrouter_key
+
+    explicit_url = os.environ.get("CRS_LLM_BASE_URL", "").strip().rstrip("/")
+    if explicit_url:
+        base_url = explicit_url
+    elif not crs_key and not openai_key and openrouter_key:
+        base_url = "https://openrouter.ai/api/v1"
+    else:
+        base_url = "https://api.openai.com/v1"
+
+    model = os.environ.get("CRS_LLM_MODEL", "").strip() or "gpt-4o-mini"
+    return (base_url, api_key, model)
+
+
+def llm_configured() -> bool:
+    base_url, api_key, _ = _provider_config()
+    if api_key:
+        return True
+    explicit_url = os.environ.get("CRS_LLM_BASE_URL", "").strip()
+    return bool(explicit_url and _is_local_url(base_url))
 
 
 def _base_url() -> str:
@@ -111,12 +104,6 @@ def _base_url() -> str:
 
 def _model() -> str:
     return _provider_config()[2]
-
-
-def _is_perplexity() -> bool:
-    return not os.environ.get("OPENAI_API_KEY", "").strip() and bool(
-        os.environ.get("PERPLEXITY_API_KEY", "").strip()
-    )
 
 
 def _build_user_prompt(query: str, results: List[Dict[str, Any]]) -> str:
@@ -389,18 +376,11 @@ def extract_with_llm(
     results: List[Dict[str, Any]],
     timeout: float = 45.0,
 ) -> Optional[LLMExtraction]:
-    """Run one extraction pass. Returns None when unavailable/failed —
-    callers then fall back to the regex extractor."""
+    """Run one extraction pass. Returns None when unavailable/failed."""
+    if not llm_configured() or not query.strip() or not results:
+        return None
     base_url, api_key, model = _provider_config()
-    if not api_key or not query.strip() or not results:
-        return None
-    # Share the provider circuit breaker so a dead Perplexity key fails
-    # fast here too instead of re-sending every query into a 401.
-    if _is_perplexity() and providers.perplexity_is_disabled():
-        return None
-
     prompt = _build_user_prompt(query, results)
-    is_pplx = _is_perplexity()
 
     request_body: Dict[str, Any] = {
         "model": model,
@@ -409,18 +389,15 @@ def extract_with_llm(
             {"role": "user", "content": prompt},
         ],
         "temperature": 0,
+        "response_format": {"type": "json_object"},
     }
-    # Perplexity doesn't support response_format — rely on the system prompt
-    # to enforce JSON output (plus the markdown-fence tolerance in _parse_response).
-    if not is_pplx:
-        request_body["response_format"] = {"type": "json_object"}
-    # Reasoning-mandatory Liquid LFM models on OpenRouter need low effort +
-    # enough output budget so reasoning tokens do not starve the JSON body.
     if model.lower().startswith("liquid/lfm"):
         request_body["reasoning"] = {"effort": "low"}
         request_body["max_tokens"] = 1400
 
-    headers: Dict[str, str] = {"Authorization": f"Bearer {api_key}"}
+    headers: Dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     if "openrouter.ai" in base_url.lower():
         headers["HTTP-Referer"] = "http://localhost:3000"
         headers["X-Title"] = "CRS-01"
@@ -433,8 +410,6 @@ def extract_with_llm(
                 json=request_body,
             )
             if resp.status_code != 200:
-                if _is_perplexity() and resp.status_code in (401, 403):
-                    providers.note_perplexity_auth_failure()
                 logger.warning("LLM extractor HTTP %s for %r", resp.status_code, query)
                 return None
             data = resp.json()

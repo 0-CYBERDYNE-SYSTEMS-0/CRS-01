@@ -193,39 +193,46 @@ def test_hyphen_and_space_variants_anchor():
     assert out.lineage[0]["parents"] == ["AK-47"]
 
 
-def test_openai_preferred_over_perplexity(monkeypatch):
+def test_llm_config_prefers_crs_then_openai_then_openrouter(monkeypatch):
+    monkeypatch.setenv("CRS_LLM_API_KEY", "sk-crs")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
-    monkeypatch.setenv("PERPLEXITY_API_KEY", "pplx-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
     monkeypatch.delenv("CRS_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("CRS_LLM_MODEL", raising=False)
 
     base_url, api_key, model = llm_extractor._provider_config()
-    assert api_key == "sk-openai"
-    assert base_url.startswith("https://api.openai.com")
+    assert api_key == "sk-crs"
+    assert base_url == "https://api.openai.com/v1"
     assert model == "gpt-4o-mini"
-    assert llm_extractor._is_perplexity() is False
+    assert llm_extractor.llm_configured() is True
 
 
-def test_perplexity_used_only_when_openai_absent(monkeypatch):
+def test_llm_config_openrouter_default_base_url(monkeypatch):
+    monkeypatch.delenv("CRS_LLM_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("PERPLEXITY_API_KEY", "pplx-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("CRS_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("CRS_LLM_MODEL", raising=False)
 
     base_url, api_key, model = llm_extractor._provider_config()
-    assert api_key == "pplx-key"
-    assert base_url == "https://api.perplexity.ai"
-    assert model == "sonar"
-    assert llm_extractor._is_perplexity() is True
+    assert api_key == "sk-or-test"
+    assert base_url == "https://openrouter.ai/api/v1"
+    assert model == "gpt-4o-mini"
+    assert llm_extractor.llm_configured() is True
 
 
 def test_crs_llm_base_url_and_model_respected(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.delenv("CRS_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("CRS_LLM_BASE_URL", "http://localhost:11434/v1/")
     monkeypatch.setenv("CRS_LLM_MODEL", "llama3.1")
 
-    base_url, _, model = llm_extractor._provider_config()
+    base_url, api_key, model = llm_extractor._provider_config()
     assert base_url == "http://localhost:11434/v1"
+    assert api_key == ""
     assert model == "llama3.1"
+    assert llm_extractor.llm_configured() is True
 
 
 # ===========================================================================

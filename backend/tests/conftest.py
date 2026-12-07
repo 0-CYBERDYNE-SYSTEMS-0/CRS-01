@@ -38,6 +38,9 @@ def scratch_stores(tmp_path, monkeypatch):
     monkeypatch.setenv("CRS_DECISION_ENABLED", "false")
     if os.environ.get("CRS_LIVE_TESTS", "").strip() not in ("1", "true", "yes"):
         for _var in (
+            "CRS_LLM_API_KEY",
+            "CRS_LLM_BASE_URL",
+            "CRS_LLM_MODEL",
             "OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
             "PERPLEXITY_API_KEY",
@@ -47,8 +50,6 @@ def scratch_stores(tmp_path, monkeypatch):
             "SEARXNG_AUTH_HEADER",
             "JEV_API_KEY",
             "JEV_BASE_URL",
-            "CRS_LLM_BASE_URL",
-            "CRS_LLM_MODEL",
             "CRS_DECISION_BASE_URL",
             "CRS_DECISION_MODEL",
         ):
