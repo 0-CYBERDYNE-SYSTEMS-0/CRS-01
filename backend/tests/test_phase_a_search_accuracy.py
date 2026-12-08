@@ -37,13 +37,10 @@ from src.ingestion.research.orchestrator import (
     claim_tier,
 )
 from src.ingestion.research.providers import (
-    CANNABIS_ARCHIVE_DOMAINS,
     CANNABIS_FORUM_DOMAINS,
     CANNABIS_LINEAGE_DB_DOMAINS,
-    PRIMARY_HISTORY_DOMAINS,
     ProviderResult,
     SearXNGProvider,
-    TavilyProvider,
     get_research_providers,
 )
 
@@ -193,39 +190,46 @@ def test_hyphen_and_space_variants_anchor():
     assert out.lineage[0]["parents"] == ["AK-47"]
 
 
-def test_openai_preferred_over_perplexity(monkeypatch):
+def test_llm_config_prefers_crs_then_openai_then_openrouter(monkeypatch):
+    monkeypatch.setenv("CRS_LLM_API_KEY", "sk-crs")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
-    monkeypatch.setenv("PERPLEXITY_API_KEY", "pplx-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
     monkeypatch.delenv("CRS_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("CRS_LLM_MODEL", raising=False)
 
     base_url, api_key, model = llm_extractor._provider_config()
-    assert api_key == "sk-openai"
-    assert base_url.startswith("https://api.openai.com")
+    assert api_key == "sk-crs"
+    assert base_url == "https://api.openai.com/v1"
     assert model == "gpt-4o-mini"
-    assert llm_extractor._is_perplexity() is False
+    assert llm_extractor.llm_configured() is True
 
 
-def test_perplexity_used_only_when_openai_absent(monkeypatch):
+def test_llm_config_openrouter_default_base_url(monkeypatch):
+    monkeypatch.delenv("CRS_LLM_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("PERPLEXITY_API_KEY", "pplx-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("CRS_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("CRS_LLM_MODEL", raising=False)
 
     base_url, api_key, model = llm_extractor._provider_config()
-    assert api_key == "pplx-key"
-    assert base_url == "https://api.perplexity.ai"
-    assert model == "sonar"
-    assert llm_extractor._is_perplexity() is True
+    assert api_key == "sk-or-test"
+    assert base_url == "https://openrouter.ai/api/v1"
+    assert model == "gpt-4o-mini"
+    assert llm_extractor.llm_configured() is True
 
 
 def test_crs_llm_base_url_and_model_respected(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    monkeypatch.delenv("CRS_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("CRS_LLM_BASE_URL", "http://localhost:11434/v1/")
     monkeypatch.setenv("CRS_LLM_MODEL", "llama3.1")
 
-    base_url, _, model = llm_extractor._provider_config()
+    base_url, api_key, model = llm_extractor._provider_config()
     assert base_url == "http://localhost:11434/v1"
+    assert api_key == ""
     assert model == "llama3.1"
+    assert llm_extractor.llm_configured() is True
 
 
 # ===========================================================================
@@ -446,82 +450,22 @@ def test_searxng_auth_header_forms():
 
 
 def test_research_providers_include_searxng_when_configured(monkeypatch):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.delenv("PERPLEXITY_API_KEY", raising=False)
     monkeypatch.setenv("SEARXNG_URL", "http://searx.local")
 
     names = [p.name for p in get_research_providers()]
-    assert "searxng" in names
-    assert names.index("searxng") < names.index("duckduckgo")
+    assert names == ["searxng", "wikipedia"]
 
     monkeypatch.delenv("SEARXNG_URL", raising=False)
-    assert "searxng" not in [p.name for p in get_research_providers()]
+    assert [p.name for p in get_research_providers()] == ["wikipedia"]
 
 
 def test_curated_domain_constants_are_consistent():
     assert "icmag.com" in CANNABIS_FORUM_DOMAINS
     assert "seedfinder.eu" in CANNABIS_LINEAGE_DB_DOMAINS
-    assert "web.archive.org" in CANNABIS_ARCHIVE_DOMAINS
-    assert PRIMARY_HISTORY_DOMAINS == (
-        CANNABIS_FORUM_DOMAINS
-        + CANNABIS_LINEAGE_DB_DOMAINS
-        + CANNABIS_ARCHIVE_DOMAINS
-    )
 
 
 # ===========================================================================
-# 5b. TavilyProvider.search_domains
-# ===========================================================================
-
-def test_tavily_search_domains_passes_include_domains_and_uses_raw_content(monkeypatch):
-    captured = {}
-
-    def handler(method, url, body, headers):
-        captured["body"] = body
-        return _FakeResponse(200, {
-            "results": [{
-                "title": "Thread",
-                "url": "https://icmag.com/thread/9",
-                "content": "short teaser",
-                "raw_content": "<p>Long body about Alpha and Beta</p>",
-                "score": 0.42,
-            }]
-        })
-
-    calls = _patch_httpx(monkeypatch, handler)
-    p = TavilyProvider("tvly-key")
-    results = p.search_domains("Subject lineage", ["icmag.com", "overgrow.com"], limit=5)
-
-    assert len(calls) == 1 and calls[0][0] == "POST"
-    body = captured["body"]
-    assert body["include_domains"] == ["icmag.com", "overgrow.com"]
-    assert body["include_answer"] is False
-    assert body["search_depth"] == "advanced"
-    assert body["include_raw_content"] is True
-
-    assert len(results) == 1
-    # raw_content is richer than content → cleaned excerpt wins.
-    assert results[0].snippet == "Long body about Alpha and Beta"
-    assert results[0].score == 0.42
-
-
-def test_tavily_search_domains_falls_back_to_content(monkeypatch):
-    def handler(method, url, body, headers):
-        return _FakeResponse(200, {
-            "results": [{
-                "title": "T", "url": "https://icmag.com/t",
-                "content": "the teaser", "raw_content": "", "score": 0.1,
-            }]
-        })
-
-    _patch_httpx(monkeypatch, handler)
-    p = TavilyProvider("tvly-key")
-    results = p.search_domains("q", ["icmag.com"], limit=3)
-    assert results[0].snippet == "the teaser"
-
-
-# ===========================================================================
-# 5c. Orchestrator — scoped queries, sweeps, LLM fallback
+# 5c. Orchestrator — scoped queries, forum sweeps, LLM fallback
 # ===========================================================================
 
 class _RecordingProvider:
@@ -541,48 +485,39 @@ class _SweepProvider(_RecordingProvider):
     def __init__(self, name):
         super().__init__(name)
         self.forum_calls = []
-        self.domain_calls = []
 
     def search_forums(self, query, limit=8):
         self.forum_calls.append((query, limit))
         return []
 
-    def search_domains(self, query, domains, limit=8, include_raw_content=True):
-        self.domain_calls.append((query, tuple(domains), limit))
-        return []
-
 
 def test_web_providers_get_scoped_query_wikipedia_bare():
-    tavily_like = _RecordingProvider(
-        "tavily",
+    searx_like = _RecordingProvider(
+        "searxng",
         [ProviderResult(
             title="Subject (cannabis)",
             url="https://example.test/subject",
             snippet="Subject is Alpha × Beta, a cannabis strain.",
-            source="tavily",
+            source="searxng",
         )],
     )
     wiki_like = _RecordingProvider("wikipedia", [])
 
-    orch = ResearchOrchestrator(providers=[tavily_like, wiki_like], max_depth=0)
+    orch = ResearchOrchestrator(providers=[searx_like, wiki_like], max_depth=0)
     run = orch.run("Subject")
 
     assert run.error is None
-    assert tavily_like.queries[0] == "Subject cannabis strain lineage genetics"
+    assert searx_like.queries[0] == "Subject cannabis strain lineage genetics"
     assert wiki_like.queries[0] == "Subject"
 
 
-def test_depth_zero_invokes_forum_and_domain_sweeps():
+def test_depth_zero_invokes_forum_sweep():
     sweep = _SweepProvider("searxng")
     orch = ResearchOrchestrator(providers=[sweep], max_depth=0)
     run = orch.run("Subject")
     assert run.error is None
 
     assert sweep.forum_calls and sweep.forum_calls[0][0] == "Subject"
-    assert sweep.domain_calls
-    query, domains, _limit = sweep.domain_calls[0]
-    assert domains == PRIMARY_HISTORY_DOMAINS
-    assert "lineage genetics parents cross" in query
 
 
 def test_sweeps_not_run_below_depth_zero():
@@ -955,37 +890,6 @@ def test_searxng_forums_cache_key_varies_by_url(monkeypatch):
 
     p2 = SearXNGProvider("http://b.local")     # different base URL → 2 more
     p2.search_forums("cacheforum", limit=4)
-    assert len(calls) == 4
-
-
-def _tavily_result_handler():
-    def handler(method, url, body, headers):
-        return _FakeResponse(200, {
-            "results": [{"title": "T", "url": "https://icmag.com/t",
-                         "content": "teaser", "score": 0.2}]
-        })
-    return handler
-
-
-def test_tavily_search_domains_cache_key_varies(monkeypatch):
-    calls = _patch_httpx(monkeypatch, _tavily_result_handler())
-    p = TavilyProvider("k")
-
-    p.search_domains("dm", ["icmag.com"], limit=3, include_raw_content=True)
-    p.search_domains("dm", ["icmag.com"], limit=3, include_raw_content=True)
-    assert len(calls) == 1  # identical config → cache hit
-
-    p.search_domains("dm", ["icmag.com"], limit=3, include_raw_content=False)
-    assert len(calls) == 2  # include_raw_content folded into key
-
-    p.search_domains("dm", ["overgrow.com"], limit=3, include_raw_content=True)
-    assert len(calls) == 3  # different domain set
-
-    p.search_domains("dm", ["overgrow.com", "icmag.com"], limit=3, include_raw_content=True)
-    assert len(calls) == 4
-
-    # Same domain SET, different order → same deterministic key → cache hit.
-    p.search_domains("dm", ["icmag.com", "overgrow.com"], limit=3, include_raw_content=True)
     assert len(calls) == 4
 
 

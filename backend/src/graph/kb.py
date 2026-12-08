@@ -231,14 +231,6 @@ def connect() -> sqlite3.Connection:
             ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
             ("quarantine_reason", "TEXT"),
             ("role", "TEXT"),
-            # System One advisory annotations (Issue #9). Ordering/shading
-            # signals only — they never gate a write and never feed
-            # recompute()/claim_tier().
-            ("signal_score", "REAL"),
-            ("signal_grade", "TEXT"),
-            ("relation_class", "TEXT"),
-            ("decision_model", "TEXT"),
-            ("echo_flag", "INTEGER"),
         ),
     )
     _ensure_columns(
@@ -247,11 +239,6 @@ def connect() -> sqlite3.Connection:
         (
             ("quarantined", "INTEGER NOT NULL DEFAULT 0"),
             ("quarantine_reason", "TEXT"),
-            ("signal_score", "REAL"),
-            ("signal_grade", "TEXT"),
-            ("relation_class", "TEXT"),
-            ("decision_model", "TEXT"),
-            ("echo_flag", "INTEGER"),
         ),
     )
     _ensure_columns(
@@ -288,8 +275,6 @@ def connect() -> sqlite3.Connection:
             ("llm_model", "TEXT"),
         ),
     )
-    _drop_search_lead_images(conn)
-    _drop_off_cultivar_summaries(conn)
     if _ensure_safe_aliases(conn):
         # Newly attached aliases must flow into derived edges and release
         # any gated observations that now name a known strain. Do it here
@@ -436,27 +421,6 @@ def _now() -> int:
     return int(time.time())
 
 
-def _drop_search_lead_images(conn: sqlite3.Connection) -> None:
-    """Null Wikipedia hero images already stored on strains.
-
-    The summary endpoint's thumbnail is the lead image of whichever
-    article matched the name (a border map for Afghani, a song cover for
-    Purple Haze). Fill-only-if-null then froze the first one. Merges no
-    longer write ``image_url``; this clears the rows that already did.
-    A non-Wikipedia URL is left alone — nothing in the pipeline writes
-    one, so that value was set by hand.
-    """
-    conn.execute(
-        """
-        UPDATE strains SET image_url = NULL
-        WHERE image_url IS NOT NULL AND (
-            image_url LIKE '%wikimedia.org%'
-            OR image_url LIKE '%wikipedia.org%'
-        )
-        """
-    )
-
-
 # ---------------------------------------------------------------------------
 # Writers — raw evidence first, aggregates derived
 # ---------------------------------------------------------------------------
@@ -506,17 +470,8 @@ def upsert_strain(
 
 
 def _classify_source_kind(url: str, engine: str = "") -> Optional[str]:
-    """Best-effort source-kind classification for a sources row.
-
-    Imported lazily so the graph layer does not hard-depend on the research
-    package at import time; a failure degrades to NULL (unknown), never an
-    error on the write path.
-    """
-    try:
-        from ..ingestion.research.page_fetcher import classify_source_kind
-        return classify_source_kind(url, engine)
-    except Exception:  # noqa: BLE001 - classification is best-effort
-        return None
+    from .agreement import classify_source_kind
+    return classify_source_kind(url, engine)
 
 
 def upsert_source(
@@ -611,14 +566,6 @@ def set_source_archive(
     return dict(row) if row else None
 
 
-def _norm_echo(value: Any) -> Optional[int]:
-    """Tri-state echo flag: True/False when the engine decided, NULL when
-    no decision was recorded (absent is absent, honestly)."""
-    if value is None or value == "":
-        return None
-    return 1 if value else 0
-
-
 def record_lineage_observation(
     conn: sqlite3.Connection,
     child_name: str,
@@ -630,11 +577,6 @@ def record_lineage_observation(
     engine: str = "",
     excerpt: str = "",
     role: Optional[str] = None,
-    signal_score: Optional[float] = None,
-    signal_grade: str = "",
-    relation_class: str = "",
-    decision_model: str = "",
-    echo_flag: Any = None,
 ) -> None:
     """One raw (child ← parent) observation from one source URL.
 
@@ -642,45 +584,25 @@ def record_lineage_observation(
     writes against the canonical strain. Unknown names keep their observed
     slug (the unresolved-parent gate then holds them). Role is stored only
     when explicit; ON CONFLICT never overwrites a previously recorded role.
-
-    The ``signal_*`` / ``relation_class`` / ``decision_model`` / ``echo_flag``
-    kwargs are System One ADVISORY annotations: they shade and order the UI,
-    never gate a write, never reach recompute()/claim_tier(). Newest
-    non-null judgement wins on re-observation.
     """
     child = lookup_canonical_slug(conn, child_name) or normalize_slug(child_name)
     parent = lookup_canonical_slug(conn, parent_name) or normalize_slug(parent_name)
     if not child or not parent or child == parent:
         return
     stored_role = _norm_role(role)
-    score = None
-    try:
-        if signal_score is not None and signal_score != "":
-            score = max(0.0, min(1.0, float(signal_score)))
-    except (TypeError, ValueError):
-        score = None
     conn.execute(
         """
         INSERT INTO lineage_sources (child_slug, parent_slug, source_url,
                                      source_title, engine, confidence,
-                                     excerpt, observed_at, role,
-                                     signal_score, signal_grade,
-                                     relation_class, decision_model, echo_flag)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                     excerpt, observed_at, role)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(child_slug, parent_slug, source_url) DO UPDATE SET
             confidence = MAX(lineage_sources.confidence, excluded.confidence),
             excerpt    = COALESCE(NULLIF(excluded.excerpt, ''), lineage_sources.excerpt),
-            role       = COALESCE(lineage_sources.role, excluded.role),
-            signal_score   = COALESCE(excluded.signal_score, lineage_sources.signal_score),
-            signal_grade   = COALESCE(NULLIF(excluded.signal_grade, ''), lineage_sources.signal_grade),
-            relation_class = COALESCE(NULLIF(excluded.relation_class, ''), lineage_sources.relation_class),
-            decision_model = COALESCE(NULLIF(excluded.decision_model, ''), lineage_sources.decision_model),
-            echo_flag      = COALESCE(excluded.echo_flag, lineage_sources.echo_flag)
+            role       = COALESCE(lineage_sources.role, excluded.role)
         """,
         (child, parent, source_url, source_title, engine,
-         confidence, excerpt, _now(), stored_role,
-         score, signal_grade or None, relation_class or None,
-         decision_model or None, _norm_echo(echo_flag)),
+         confidence, excerpt, _now(), stored_role),
     )
 
 
@@ -694,65 +616,15 @@ def record_claim(
     confidence: float = 0.5,
     source_url: str = "",
     excerpt: str = "",
-    signal_score: Optional[float] = None,
-    signal_grade: str = "",
-    relation_class: str = "",
-    decision_model: str = "",
-    echo_flag: Any = None,
 ) -> None:
-    score = None
-    try:
-        if signal_score is not None and signal_score != "":
-            score = max(0.0, min(1.0, float(signal_score)))
-    except (TypeError, ValueError):
-        score = None
     conn.execute(
         """
         INSERT INTO claims (child_slug, type, value, trust_tier, confidence,
-                            source_url, excerpt, created_at,
-                            signal_score, signal_grade, relation_class,
-                            decision_model, echo_flag)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source_url, excerpt, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (child_slug, type_, value, trust_tier, confidence,
-         source_url, excerpt, _now(),
-         score, signal_grade or None, relation_class or None,
-         decision_model or None, _norm_echo(echo_flag)),
-    )
-
-
-def _refresh_claim_advisory(
-    conn: sqlite3.Connection, claim_id: int, claim: Dict[str, Any]
-) -> None:
-    """Refresh ONLY a claim's System One advisory columns from a fresh
-    verdict. The assertion itself (value, source_url, excerpt, trust_tier,
-    created_at) is immutable here: System One shades a claim, it never
-    rewrites one — and never the human-only trust tier. Newest non-null
-    judgement wins, mirroring ``record_lineage_observation``."""
-    score = None
-    try:
-        if claim.get("signal_score") is not None and claim.get("signal_score") != "":
-            score = max(0.0, min(1.0, float(claim["signal_score"])))
-    except (TypeError, ValueError):
-        score = None
-    conn.execute(
-        """
-        UPDATE claims SET
-            signal_score   = COALESCE(?, signal_score),
-            signal_grade   = COALESCE(NULLIF(?, ''), signal_grade),
-            relation_class = COALESCE(NULLIF(?, ''), relation_class),
-            decision_model = COALESCE(NULLIF(?, ''), decision_model),
-            echo_flag      = COALESCE(?, echo_flag)
-        WHERE id = ?
-        """,
-        (
-            score,
-            claim.get("signal_grade") or "",
-            claim.get("relation_class") or "",
-            claim.get("decision_model") or "",
-            _norm_echo(claim.get("echo_flag")),
-            int(claim_id),
-        ),
+         source_url, excerpt, _now()),
     )
 
 
@@ -983,233 +855,8 @@ def recompute(conn: sqlite3.Connection) -> None:
 # High-level merge — ingest a completed research run
 # ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Evidence-grounded summary fallback — mined from a run's raw evidence.
-# VERBATIM only: the stored summary is a lead excerpt of one real snippet,
-# never rewritten, never stitched from multiple sources. It only ever fills
-# a NULL (LLM-provided or human text always wins) and always carries its
-# source attribution.
-# ---------------------------------------------------------------------------
-
-# Mirrors the orchestrator's strong cannabis-only tokens. Kept local so the
-# graph store does not depend on the ingestion package (no circular import
-# risk, no heavy provider imports pulled into every kb reader).
-_STRONG_CANNABIS_HINTS = (
-    "cannabis", "marijuana", "hemp", "thc", "cbd", "cannabinoid",
-    "terpene", "indica", "sativa", "ruderalis", "kush", "haze",
-    "strain", "cultivar", "pot strain", "bud", "weed", "cannabies",
-)
-
-_SENTENCE_RE = re.compile(r"[^!?.]+[!?.]+")
-
-# Nouns that mean this page is about the named plant. "variety" is the
-# ordinary synonym of strain/cultivar. "cannabis strain" is one noun.
-_CULTIVAR_NOUN = (
-    r"(?:cannabis\s+strain|cannabis|cultivar|strain|hybrid|indica|sativa|variety)"
-)
-# Words that break a modifier run. Without this stop list, "is a parent of
-# this hybrid" and "is listed among the parents of this hybrid" look like
-# a cultivar predicate just because "hybrid" sits a few tokens later.
-_RELATION_WORD = (
-    "of|for|in|into|on|onto|among|amongst|with|by|from|to|the|this|that|"
-    "these|those|our|their|its|as|at|than|via|per|between|across|after|"
-    "about|not|only|just|parent|parents|cross|crossing"
-)
-_MODIFIER = rf"(?:(?!(?:{_RELATION_WORD})\b)[\w'’-]+\s+)"
-_OTHER_WORK_NOUN = (
-    r"(?:tv\s+series|song|film|movie|album|band|series|novel|book|"
-    r"episode|single|soundtrack)"
-)
-_QUOTE_TAIL = r"[\"“”'’)\]]*"
-# Copula or appositive whose noun is another work ("is a song", ", a film").
-# Modifiers stop at relation words, so "is a cannabis strain named after
-# the song" stays a cultivar sentence.
-_OTHER_WORK_COPULA = re.compile(
-    rf"\bis\s+(?:an?|the)\s+(?:{_MODIFIER}){{0,4}}{_OTHER_WORK_NOUN}\b",
-    re.I,
-)
-_OTHER_WORK_TITLE = re.compile(
-    r"\bis\s+the\s+title(?:\s+character)?\s+of\b",
-    re.I,
-)
-_OTHER_WORK_APPOSITIVE = re.compile(
-    rf"{_QUOTE_TAIL}\s*,\s*(?:an?|the)\s+(?:{_MODIFIER}){{0,4}}{_OTHER_WORK_NOUN}\b",
-    re.I,
-)
-# "the film White Widow" / "the song, Purple Haze": the name belongs to the
-# other work even when "is a cannabis strain" follows in the same sentence.
-_OTHER_WORK_BEFORE_NAME = re.compile(
-    rf"\b{_OTHER_WORK_NOUN}\b(?:\s+(?:called|named|titled))?\s*[,:]?\s*{_QUOTE_TAIL}$",
-    re.I,
-)
-_OTHER_WORK_PAREN = re.compile(
-    r"\b(?:song|film|movie|album|band|series|novel|book|episode|single|soundtrack|disambiguation)\b",
-    re.I,
-)
-_SUMMARY_LABEL = re.compile(r"^summary:\s*", re.I)
-# "AK-47, also known simply as AK, is a cannabis strain"
-_ALIAS_BRIDGE = (
-    r"(?:\s*,\s*also\s+known\s+(?:simply\s+)?as\s+[\w'’-]+"
-    r"(?:\s+[\w'’-]+){0,3}\s*,)?"
-)
-# Article + modifiers ("is a California-born sativa-dominant hybrid"), or a
-# bare noun ("is sativa"). The article is required once modifiers appear,
-# which is what rejects "is listed among the parents of this hybrid".
-_COPULA_CULTIVAR = re.compile(
-    _ALIAS_BRIDGE
-    + rf"{_QUOTE_TAIL}\s+is\s+(?:(?:an?|the)\s+(?:{_MODIFIER}){{0,6}})?"
-    + rf"{_CULTIVAR_NOUN}\b",
-    re.I,
-)
-_APPOSITIVE_CULTIVAR = re.compile(
-    rf"{_QUOTE_TAIL}\s*,\s*(?:an?|the)\s+(?:{_MODIFIER}){{0,6}}{_CULTIVAR_NOUN}\b",
-    re.I,
-)
-
-
-def _strain_name_pattern(name: str) -> Optional[re.Pattern[str]]:
-    parts = re.findall(r"[a-z0-9]+", (name or "").lower())
-    if not parts:
-        return None
-    body = r"[\s\-_]*".join(re.escape(p) for p in parts)
-    return re.compile(body, re.I)
-
-
-def _anchored_cultivar(pattern: re.Pattern[str], text: str) -> bool:
-    """True when ``pattern`` matches at the start of ``text``.
-
-    A match that ends on "variety" and continues "of a song/film/…" is a
-    different work, not a cultivar predicate.
-    """
-    match = pattern.match(text)
-    if match is None:
-        return False
-    if re.search(r"variety$", match.group(0), re.I) is None:
-        return True
-    rest = text[match.end():]
-    other = re.match(
-        rf"\s+of\s+(?:an?\s+|the\s+)?(?:{_MODIFIER}){{0,3}}{_OTHER_WORK_NOUN}\b",
-        rest,
-        re.I,
-    )
-    return other is None
-
-
-def _alternate_cultivar_wording(first: str, name_body: str) -> bool:
-    """True when the lead names this strain with something other than
-    "Name is a strain": "hybrid cultivar named Name", "known as Name",
-    "call this indica cultivar Name", or "the cannabis strain Name".
-    A parent/cross mention ("parent of the hybrid Name") does not count.
-    """
-    named = re.compile(
-        rf"{_CULTIVAR_NOUN}\b(?:\s*,)?"
-        rf"(?:\s+(?!(?:{_RELATION_WORD})\b)[\w'’-]+){{0,6}}\s*,?\s*"
-        rf"(?:named|called|known\s+(?:simply\s+)?as)\s+"
-        rf"(?:simply\s+|the\s+)?{_QUOTE_TAIL}?(?:{name_body})\b",
-        re.I,
-    )
-    called = re.compile(
-        rf"\b(?:call(?:ed)?|named)\s+(?:this\s+|the\s+|an?\s+)?"
-        rf"(?:{_MODIFIER}){{0,4}}{_CULTIVAR_NOUN}\s+"
-        rf"{_QUOTE_TAIL}?(?:{name_body})\b",
-        re.I,
-    )
-    if named.search(first) or called.search(first):
-        return True
-    juxtaposed = re.compile(
-        rf"\b(?:an?|the|this)\s+(?:{_MODIFIER}){{0,4}}{_CULTIVAR_NOUN}\s*,?\s*"
-        rf"{_QUOTE_TAIL}?(?:{name_body})\b",
-        re.I,
-    )
-    found = juxtaposed.search(first)
-    if found is None:
-        return False
-    window = first[max(0, found.start() - 48):found.start()]
-    return re.search(r"\b(?:parent|parents|cross|crossing)\b", window, re.I) is None
-
-
-def _page_describes_cultivar(title: str, text: str, name: str) -> bool:
-    """True when ``text`` is about ``name`` as a cannabis cultivar.
-
-    Mentioning the name next to a cannabis word is not enough. The first
-    sentence has to predicate this name as a cultivar (including "variety",
-    an appositive, or "hybrid cultivar named Name"). A song, film, shop
-    listing, or parent mention can put the same name first and still fail:
-    "is a parent of this hybrid" is not "is a hybrid", and "the song Name
-    is a cannabis strain…" is still about the song.
-    """
-    pat = _strain_name_pattern(name)
-    if pat is None:
-        return False
-    paren = re.search(r"\(([^)]*)\)", title or "")
-    if paren and _OTHER_WORK_PAREN.search(paren.group(1)):
-        return False
-    lead = _SUMMARY_LABEL.sub("", re.sub(r"\s+", " ", (text or "").strip()))
-    first = lead.split(".")[0] if lead else ""
-    found = pat.search(first)
-    if not found:
-        return False
-    if _OTHER_WORK_BEFORE_NAME.search(first[:found.start()]):
-        return False
-    after = first[found.end():]
-    if _OTHER_WORK_COPULA.search(after) or _OTHER_WORK_TITLE.search(after):
-        return False
-    if _OTHER_WORK_APPOSITIVE.match(after):
-        return False
-    if _anchored_cultivar(_COPULA_CULTIVAR, after):
-        return True
-    if _anchored_cultivar(_APPOSITIVE_CULTIVAR, after):
-        return True
-    return _alternate_cultivar_wording(first, pat.pattern)
-
-
-def _drop_off_cultivar_summaries(conn: sqlite3.Connection) -> None:
-    """Null mined summaries whose source page is not the cultivar article.
-
-    Only rows that carry summary attribution are touched, so an
-    LLM-written or hand-set summary (no source URL) stays. Fill-only-if-null
-    froze the first accepted page; this drops the ones that were never
-    about the strain. AK-47's cannabis article stays. A song page does not.
-    """
-    rows = conn.execute(
-        """
-        SELECT slug, name, summary, summary_source_title
-        FROM strains
-        WHERE summary_source_url IS NOT NULL
-          AND summary IS NOT NULL
-          AND trim(summary) != ''
-        """
-    ).fetchall()
-    for row in rows:
-        if _page_describes_cultivar(
-            row["summary_source_title"] or "",
-            row["summary"] or "",
-            row["name"] or "",
-        ):
-            continue
-        conn.execute(
-            """
-            UPDATE strains
-            SET summary = NULL,
-                summary_source_url = NULL,
-                summary_source_title = NULL
-            WHERE slug = ?
-            """,
-            (row["slug"],),
-        )
-
-
-def _looks_strongly_cannabis_text(text: str) -> bool:
-    haystack = (text or "").lower()
-    return any(h in haystack for h in _STRONG_CANNABIS_HINTS)
-
-
 def _mentions_strain(haystack: str, name: str) -> bool:
-    """Case-insensitive, hyphen/space-insensitive name containment.
-
-    "AK-47" matches "AK 47", "ak-47", "ak47" — the same string written the
-    ways the open web actually writes strain names.
-    """
+    """Case-insensitive, hyphen/space-insensitive name containment."""
     token = re.sub(r"[\s\-_]+", " ", (name or "").lower()).strip()
     if not token:
         return False
@@ -1217,107 +864,6 @@ def _mentions_strain(haystack: str, name: str) -> bool:
     norm = re.sub(r"[\s\-_]+", " ", (haystack or "").lower())
     compact = re.sub(r"[\s\-_]+", "", (haystack or "").lower())
     return token in norm or (len(token_compact) >= 2 and token_compact in compact)
-
-
-def _lead_sentences(text: str, *, max_sentences: int = 3, max_chars: int = 400) -> str:
-    """Verbatim lead of ``text``: up to ``max_sentences`` sentences within
-    ``max_chars``, cut only at a sentence boundary (or a word boundary when
-    the first sentence alone exceeds the budget) — never mid-word, never
-    rewritten. Abbreviation-like fragments ("Mr.") fold into the sentence
-    that follows so the cut lands on a real boundary."""
-    text = re.sub(r"\s+", " ", (text or "").strip())
-    if not text:
-        return ""
-    chunks = [m.group(0).strip() for m in _SENTENCE_RE.finditer(text)]
-    merged: List[str] = []
-    for chunk in chunks:
-        if merged and len(merged[-1]) < 12:
-            merged[-1] += " " + chunk
-        else:
-            merged.append(chunk)
-    out: List[str] = []
-    total = 0
-    for s in merged:
-        if len(out) >= max_sentences:
-            break
-        if out and total + 1 + len(s) > max_chars:
-            break
-        if not out and len(s) > max_chars:
-            cut = s[:max_chars]
-            sp = cut.rfind(" ")
-            if sp > 0:
-                cut = cut[:sp]
-            return cut.strip()
-        out.append(s)
-        total += len(s) + (1 if total else 0)
-    return " ".join(out).strip()
-
-
-def _mine_summary_from_raw(
-    raw_dir: Optional[str], query: str
-) -> Optional[Dict[str, Optional[str]]]:
-    """Best verbatim summary candidate from a run's raw provider evidence.
-
-    Reads the JSON dumps the research orchestrator persisted under
-    ``raw/<run_id>/*.json`` ({title, url, snippet, source, score,
-    image_url}). A candidate must (a) mention the strain name
-    (hyphen/space-insensitive), (b) look cannabis-relevant (the same
-    strong-token gate the orchestrator applies before extraction), and
-    (c) actually describe that cultivar (``_page_describes_cultivar``).
-    Alternate leads ("variety", "hybrid cultivar named X", an appositive)
-    qualify. An early same-name mention does not when its predicate
-    belongs to a song, film, shop listing, or a different cross.
-    Disambiguation stubs ("may refer to") never describe anything and
-    are skipped. Scoring: Wikipedia-sourced rows first, then longer
-    snippets.
-    Missing/None ``raw_dir`` (e.g. in tests) yields None — no summary is
-    invented.
-    """
-    if not raw_dir:
-        return None
-    directory = Path(raw_dir)
-    try:
-        paths = sorted(directory.glob("*.json"))
-    except OSError:
-        return None
-    best: Optional[Tuple[Tuple[int, int], str, str, str]] = None
-    for path in paths:
-        try:
-            row = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(row, dict):
-            continue
-        snippet = (row.get("snippet") or "").strip()
-        title = (row.get("title") or "").strip()
-        url = (row.get("url") or "").strip()
-        if not snippet or not url:
-            continue
-        haystack = f"{title} {snippet}"
-        if not _mentions_strain(haystack, query):
-            continue
-        if not _looks_strongly_cannabis_text(haystack):
-            continue
-        if "disambiguation" in title.lower() or "may refer to" in snippet[:200].lower():
-            continue
-        if not _page_describes_cultivar(title, snippet, query):
-            continue
-        summary = _lead_sentences(snippet)
-        if not summary:
-            continue
-        score = (
-            1 if (row.get("source") or "").lower().startswith("wikipedia") else 0,
-            len(summary),
-        )
-        if best is None or score > best[0]:
-            best = (score, url, title, summary)
-    if best is None:
-        return None
-    return {
-        "summary": best[3],
-        "summary_source_url": best[1],
-        "summary_source_title": best[2],
-    }
 
 
 def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -1437,13 +983,6 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                     engine=c.get("source_engine", ""),
                     excerpt=c.get("snippet_excerpt", ""),
                     role=role,
-                    # System One advisory annotations — passed through
-                    # verbatim (or absent). Never used for gating here.
-                    signal_score=c.get("signal_score"),
-                    signal_grade=c.get("signal_grade") or "",
-                    relation_class=c.get("relation_class") or "",
-                    decision_model=c.get("decision_model") or "",
-                    echo_flag=c.get("echo_flag"),
                 )
                 if not known:
                     written_child = (
@@ -1468,17 +1007,8 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                         confidence=float(c.get("confidence", 0.5)),
                         source_url=c.get("source_url", ""),
                         excerpt=c.get("snippet_excerpt", ""),
-                        signal_score=c.get("signal_score"),
-                        signal_grade=c.get("signal_grade") or "",
-                        relation_class=c.get("relation_class") or "",
-                        decision_model=c.get("decision_model") or "",
-                        echo_flag=c.get("echo_flag"),
                     )
                     counts["claims"] += 1
-                else:
-                    # A re-observation of an existing assertion: refresh the
-                    # advisory shading only. The raw claim row is immutable.
-                    _refresh_claim_advisory(conn, int(dedup["id"]), c)
 
         # Metadata-only strains (e.g. the subject when no parents were found).
         # The subject is minted only when there is qualifying NON-synthesized
@@ -1528,27 +1058,6 @@ def merge_research_run(run: Dict[str, Any]) -> Dict[str, Any]:
                 )
         if materialize_subject and run.get("query"):
             _touch(run["query"])
-
-        # Evidence-grounded summary fallback: when the subject strain has no
-        # description at all, mine this run's raw evidence for one. Verbatim
-        # only, attributed, and only ever fills a NULL/empty — an existing
-        # summary (LLM-provided or previously mined) is never overwritten.
-        if subject_slug:
-            subject_row = conn.execute(
-                "SELECT summary FROM strains WHERE slug=?", (subject_slug,)
-            ).fetchone()
-            if subject_row is not None and not (subject_row["summary"] or "").strip():
-                mined = _mine_summary_from_raw(
-                    run.get("raw_dir"), run.get("query") or ""
-                )
-                if mined:
-                    conn.execute(
-                        "UPDATE strains SET summary=?, summary_source_url=?, "
-                        "summary_source_title=? "
-                        "WHERE slug=? AND (summary IS NULL OR summary='')",
-                        (mined["summary"], mined["summary_source_url"],
-                         mined["summary_source_title"], subject_slug),
-                    )
 
         # Unresolved-parent gate: hold fresh unknown-parent observations
         # out of every aggregate, then release any whose parent has (in this
@@ -1642,100 +1151,7 @@ def _person_node(name: str, relation: str = "breeder") -> Dict[str, Any]:
     }
 
 
-def _claim_parent_slugs(
-    conn: sqlite3.Connection, claim_value: str
-) -> List[str]:
-    """Canonical parent slugs named by a LINEAGE claim value.
-
-    Claims are stored as ``"Child = A × B"``. Split after ``" = "`` on the
-    spaced ``×`` / ``x`` separator and resolve each display name through
-    slug-or-alias, so the result lines up with ``lineage_sources.parent_slug``
-    (which is canonical). Returns ``[]`` when the value is not a lineage
-    assertion.
-    """
-    _, sep, rhs = (claim_value or "").partition(" = ")
-    if not sep:
-        return []
-    out: List[str] = []
-    for name in re.split(r"\s+[\u00d7x]\s+", rhs):
-        name = name.strip()
-        if not name:
-            continue
-        slug = lookup_canonical_slug(conn, name) or normalize_slug(name)
-        if slug and slug not in out:
-            out.append(slug)
-    return out
-
-
-def _latest_lineage_advisory(
-    conn: sqlite3.Connection,
-    child_slug: str,
-    source_url: str,
-    parent_slugs: Iterable[str],
-) -> Optional[sqlite3.Row]:
-    """Newest System One advisory verdict recorded on raw observations for
-    this (child, source) pair — ONLY when the source's observations on file
-    for this child match the claim's exact parent set (no overlapping sibling
-    assertions like A×B and A×C sharing one URL). Returns None when the full
-    assertion cannot be unambiguously identified."""
-    target_parents = {p for p in parent_slugs if p}
-    if not child_slug or not source_url or not target_parents:
-        return None
-    claim_count = conn.execute(
-        "SELECT COUNT(*) AS c FROM claims "
-        "WHERE child_slug=? AND source_url=? AND type='LINEAGE'",
-        (child_slug, source_url),
-    ).fetchone()["c"]
-    if claim_count != 1:
-        return None
-    obs = conn.execute(
-        "SELECT parent_slug, signal_score, signal_grade, relation_class, "
-        "decision_model, echo_flag, observed_at FROM lineage_sources "
-        "WHERE child_slug=? AND source_url=? "
-        "ORDER BY (signal_score IS NULL), signal_score DESC, observed_at DESC",
-        (child_slug, source_url),
-    ).fetchall()
-    if not obs:
-        return None
-    amap = _alias_map(conn)
-    observed_parents = {_canon_slug(amap, r["parent_slug"]) for r in obs if r["parent_slug"]}
-    if observed_parents != target_parents:
-        return None
-    return obs[0]
-
-
-def _claim_node(row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
-    # Advisory shading lives on the claim row, but a claim written before
-    # the decision engine ran (or whose row was never refreshed) can still
-    # have raw observations carrying the verdict. Pull it from
-    # lineage_sources when the claim's own columns are absent — advisory
-    # fields only; the assertion and its tier are never touched. Only a
-    # LINEAGE claim is matched, and only against observations for the very
-    # parents it names, so a non-lineage claim (or a sibling assertion on
-    # the same URL) inherits nothing.
-    advisory: Dict[str, Any] = {
-        "signal_score": row["signal_score"] if "signal_score" in row.keys() else None,
-        "signal_grade": row["signal_grade"] if "signal_grade" in row.keys() else None,
-        "relation_class": row["relation_class"] if "relation_class" in row.keys() else None,
-        "decision_model": row["decision_model"] if "decision_model" in row.keys() else None,
-        "echo_flag": row["echo_flag"] if "echo_flag" in row.keys() else None,
-    }
-    claim_type = row["type"] if "type" in row.keys() else None
-    if (
-        conn is not None
-        and claim_type == "LINEAGE"
-        and any(v is None for v in advisory.values())
-    ):
-        fresh = _latest_lineage_advisory(
-            conn,
-            row["child_slug"],
-            row["source_url"],
-            _claim_parent_slugs(conn, row["value"]),
-        )
-        if fresh is not None:
-            for key in advisory:
-                if advisory[key] is None and fresh[key] is not None:
-                    advisory[key] = fresh[key]
+def _claim_node(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "id": f"claim::{row['id']}",
         "type": "Claim",
@@ -1746,31 +1162,12 @@ def _claim_node(row: sqlite3.Row, conn: Optional[sqlite3.Connection] = None) -> 
             "trust_tier": row["trust_tier"],
             "confidence": row["confidence"],
             "source_url": row["source_url"],
-            # Page title from the joined sources row, when the URL is a real
-            # http(s) source with a recorded title (provider pseudo-URLs like
-            # tavily:// do not join — stays NULL, honestly).
             "source_title": row["source_title"] if "source_title" in row.keys() else None,
             "excerpt": row["excerpt"],
-            # Archived copy of the source, when one was captured (LEFT-JOIN
-            # from sources; NULL means exactly "no capture on record").
             "wayback_url": row["wayback_url"] if "wayback_url" in row.keys() else None,
-            # Provenance when observable: how the source was classified and
-            # any author/publish metadata the page itself exposed.
             "source_kind": row["source_kind"] if "source_kind" in row.keys() else None,
             "author_handle": row["author_handle"] if "author_handle" in row.keys() else None,
             "published_at": row["published_at"] if "published_at" in row.keys() else None,
-            # System One advisory grade for this assertion (NULL when no
-            # decision engine ran — absent is absent). Shading only: it
-            # never outranks the human-only trust_tier above.
-            "signal_score": advisory["signal_score"],
-            "signal_grade": advisory["signal_grade"],
-            "relation_class": advisory["relation_class"],
-            "decision_model": advisory["decision_model"],
-            "echo_flag": (
-                bool(advisory["echo_flag"])
-                if advisory["echo_flag"] is not None
-                else None
-            ),
             "origin": "researched",
             "relation": "claim",
         },
@@ -1953,7 +1350,7 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                     ).fetchall()
             claim_child_by_id: Dict[int, str] = {}
             for cr in claim_rows:
-                cn = _claim_node(cr, conn)
+                cn = _claim_node(cr)
                 nodes[cn["id"]] = cn
                 claim_child_by_id[cr["id"]] = cr["child_slug"]
                 if cr["source_url"]:
@@ -2048,9 +1445,7 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
         obs = conn.execute(
             "SELECT ls.parent_slug, ls.source_url, ls.source_title, ls.engine, "
             "ls.confidence, ls.excerpt, ls.observed_at, ls.role, s.wayback_url, "
-            "s.source_kind, s.author_handle, s.published_at, "
-            "ls.signal_score, ls.signal_grade, ls.relation_class, "
-            "ls.decision_model, ls.echo_flag "
+            "s.source_kind, s.author_handle, s.published_at "
             "FROM lineage_sources ls "
             "LEFT JOIN sources s ON s.url = ls.source_url "
             f"WHERE ls.child_slug IN ({placeholders}) AND NOT ls.quarantined "
@@ -2085,13 +1480,6 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
             "source_kind": o["source_kind"],
             "author_handle": o["author_handle"],
             "published_at": o["published_at"],
-            # System One advisory annotation for this observation (None when
-            # no decision engine ran). Never a trust signal.
-            "signal_score": o["signal_score"] if "signal_score" in o.keys() else None,
-            "signal_grade": o["signal_grade"] if "signal_grade" in o.keys() else None,
-            "relation_class": o["relation_class"] if "relation_class" in o.keys() else None,
-            "decision_model": o["decision_model"] if "decision_model" in o.keys() else None,
-            "echo_flag": bool(o["echo_flag"]) if "echo_flag" in o.keys() and o["echo_flag"] is not None else None,
         })
 
     edges_out: List[Dict[str, Any]] = []
@@ -2161,21 +1549,11 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
         child_spellings = {norm} | {s for s, c in amap.items() if c == norm}
         placeholders = ",".join("?" * len(child_spellings))
         rows = conn.execute(
-            "SELECT parent_slug, source_url, source_title, engine, observed_at, "
-            "signal_score, signal_grade, relation_class, decision_model, echo_flag "
+            "SELECT parent_slug, source_url, source_title, engine, observed_at "
             f"FROM lineage_sources WHERE child_slug IN ({placeholders}) "
             "AND NOT quarantined",
             tuple(child_spellings),
         ).fetchall()
-
-        # Advisory grade ordering is owned by decision_engine (single
-        # implementation); imported lazily so the graph layer keeps no
-        # import-time dependency on the research package.
-        try:
-            from ..ingestion.research.decision_engine import grade_rank
-        except Exception:  # noqa: BLE001 — grading is advisory only
-            def grade_rank(_grade: Optional[str]) -> int:
-                return 99
 
         # url → assertion (set of parents) + source metadata.
         url_parents: Dict[str, Set[str]] = {}
@@ -2185,42 +1563,13 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
             url_parents.setdefault(url, set()).add(_canon_slug(amap, r["parent_slug"]))
             meta = url_meta.setdefault(
                 url,
-                {
-                    "title": "",
-                    "engine": "",
-                    "observed_at": 0,
-                    "signal_score": None,
-                    "signal_grade": None,
-                    "relation_class": None,
-                    "decision_model": None,
-                    "echo_flag": None,
-                },
+                {"title": "", "engine": "", "observed_at": 0},
             )
             if r["source_title"] and not meta["title"]:
                 meta["title"] = r["source_title"]
             if r["engine"] and not meta["engine"]:
                 meta["engine"] = r["engine"]
             meta["observed_at"] = max(meta["observed_at"], r["observed_at"])
-            score = r["signal_score"] if "signal_score" in r.keys() else None
-            if score is not None and (
-                meta["signal_score"] is None or score > meta["signal_score"]
-            ):
-                meta["signal_score"] = score
-            grade = r["signal_grade"] if "signal_grade" in r.keys() else None
-            if grade and (
-                meta["signal_grade"] is None
-                or grade_rank(grade) < grade_rank(meta["signal_grade"])
-            ):
-                meta["signal_grade"] = grade
-            for key in ("relation_class", "decision_model"):
-                value = r[key] if key in r.keys() else None
-                if value and not meta[key]:
-                    meta[key] = value
-            echo = r["echo_flag"] if "echo_flag" in r.keys() else None
-            if echo:
-                meta["echo_flag"] = True
-            elif echo is not None and meta["echo_flag"] is None:
-                meta["echo_flag"] = False
 
         # Sources grouped by the tuple they assert.
         tuple_sources: Dict[frozenset, List[Dict[str, Any]]] = {}
@@ -2231,11 +1580,6 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 "title": meta["title"],
                 "engine": meta["engine"],
                 "observed_at": meta["observed_at"],
-                "signal_score": meta["signal_score"],
-                "signal_grade": meta["signal_grade"],
-                "relation_class": meta["relation_class"],
-                "decision_model": meta["decision_model"],
-                "echo_flag": meta["echo_flag"],
             })
 
         keys = sorted(tuple_sources, key=lambda fs: sorted(fs))
@@ -2276,12 +1620,9 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 name_map[r["slug"]] = r["name"]
 
     conflicts: List[Dict[str, Any]] = []
-    echo_urls = {
-        url for url, meta in url_meta.items() if meta.get("echo_flag")
-    }
     for comp in sorted(conflict_components, key=lambda c: sorted(keys[c[0]])):
         comp_keys = sorted((keys[i] for i in comp), key=lambda fs: sorted(fs))
-        conflict = {
+        conflicts.append({
             "child": norm,
             "child_name": child_name,
             "summary": (
@@ -2299,40 +1640,8 @@ def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
                 }
                 for fs in comp_keys
             ],
-        }
-        # System One advisory category for the dispute (never a tier).
-        conflict.update(_classify_conflict_pair(comp_keys, tuple_sources, echo_urls))
-        conflicts.append(conflict)
+        })
     return conflicts
-
-
-def _classify_conflict_pair(
-    comp_keys: List[frozenset],
-    tuple_sources: Dict[frozenset, List[Dict[str, Any]]],
-    echo_urls: Set[str],
-) -> Dict[str, Any]:
-    """Advisory conflict_class for one conflicting component.
-
-    Classifies the first two distinct assertions through the single
-    implementation in decision_engine (lazy import, fail-open to a
-    deterministic verdict). A classification failure yields NO advisory
-    keys at all — absent stays absent.
-    """
-    if len(comp_keys) < 2:
-        return {}
-    try:
-        from ..ingestion.research.decision_engine import classify_conflict
-
-        a = {"parents": sorted(comp_keys[0]), "sources": tuple_sources[comp_keys[0]]}
-        b = {"parents": sorted(comp_keys[1]), "sources": tuple_sources[comp_keys[1]]}
-        verdict = classify_conflict(a, b, echo_urls=echo_urls)
-        return {
-            "conflict_class": verdict.get("conflict_class"),
-            "conflict_rationale": verdict.get("rationale"),
-            "decision_model": verdict.get("decision_model"),
-        }
-    except Exception:  # noqa: BLE001 — classification is advisory only
-        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -2741,12 +2050,6 @@ def pending_parents(limit: int = 200) -> Dict[str, Any]:
             "LIMIT ?",
             (UNRESOLVED_PARENT, limit),
         ).fetchall()
-        # Real KB strains — the ONLY candidates a suggestion may return.
-        # A suggestion is a pointer for a curator, never an auto-resolve.
-        candidates = [
-            {"slug": r["slug"], "name": r["name"]}
-            for r in conn.execute("SELECT slug, name FROM strains").fetchall()
-        ]
 
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     order: List[str] = []
@@ -2774,29 +2077,10 @@ def pending_parents(limit: int = 200) -> Dict[str, Any]:
                 "parent_name": _slug_display_name(parent),
                 "observation_count": len(grouped[parent]),
                 "children": grouped[parent],
-                "suggestion": _suggest_parent(
-                    _slug_display_name(parent), candidates
-                ),
             }
             for parent in order
         ],
     }
-
-
-def _suggest_parent(
-    parent_name: str, candidates: List[Dict[str, str]]
-) -> Optional[Dict[str, Any]]:
-    """Advisory 'did you mean this existing strain?' for a gated parent.
-
-    Lazy import + fail-open: a suggestion is a convenience for the curator,
-    never a path to materializing a parent.
-    """
-    try:
-        from ..ingestion.research.decision_engine import suggest_pending_parent
-
-        return suggest_pending_parent(parent_name, candidates=candidates)
-    except Exception:  # noqa: BLE001 — suggestion is advisory only
-        return None
 
 
 # ---------------------------------------------------------------------------

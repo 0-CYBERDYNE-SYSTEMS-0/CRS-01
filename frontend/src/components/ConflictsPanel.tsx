@@ -5,9 +5,6 @@ import { useCallback, useEffect, useState } from "react";
 import { fetchConflicts, quarantineObservation } from "@/lib/api-client";
 import { formatDate } from "@/lib/time";
 import {
-  getConflictClassLabel,
-  getRelationClassLabel,
-  getSignalGradeLabel,
   getTrustTierColor,
   isSafeHttpUrl,
   sourceDomain,
@@ -158,7 +155,6 @@ function ConflictCard({
 }) {
   const name = conflict.childName || fallbackName || conflict.child;
   const sideBySide = conflict.tuples.length === 2;
-  const conflictClassLabel = getConflictClassLabel(conflict.conflictClass);
 
   return (
     <div
@@ -179,19 +175,6 @@ function ConflictCard({
           >
             Contradicted
           </span>
-          {conflictClassLabel && (
-            <span
-              className="rounded border px-1.5 py-px text-[8px] uppercase tracking-[0.06em]"
-              style={{ color: TEXT_MUTED, borderColor: `${CONTRADICTED}44` }}
-              title={
-                conflict.conflictRationale
-                  ? `Advisory category: ${conflict.conflictRationale}`
-                  : "Advisory conflict category — the tier above is still evidence-derived"
-              }
-            >
-              {conflictClassLabel}
-            </span>
-          )}
         </div>
         <div
           className="text-[11.5px] leading-snug"
@@ -354,41 +337,6 @@ function TupleCell({
                   </span>
                 )}
                 <span className="flex shrink-0 items-center gap-1.5">
-                  {(() => {
-                    const gradeLabel = getSignalGradeLabel(s.signalGrade);
-                    const relationLabel = getRelationClassLabel(s.relationClass);
-                    return (
-                      <>
-                        {gradeLabel && (
-                          <span
-                            className="rounded border px-1 py-px text-[7.5px] uppercase tracking-[0.04em]"
-                            style={{ color: TEXT_MUTED, borderColor: "var(--border)" }}
-                            title="Advisory signal grade — never a trust signal"
-                          >
-                            {gradeLabel}
-                          </span>
-                        )}
-                        {s.echoFlag && (
-                          <span
-                            className="rounded border px-1 py-px text-[7.5px] uppercase tracking-[0.04em]"
-                            style={{ color: TEXT_FAINT, borderColor: "var(--border)" }}
-                            title="Closely duplicates another source's text — syndicated copy"
-                          >
-                            Echoed
-                          </span>
-                        )}
-                        {relationLabel && (
-                          <span
-                            className="text-[7.5px] italic"
-                            style={{ color: TEXT_FAINT }}
-                            title="Advisory relation class"
-                          >
-                            {relationLabel}
-                          </span>
-                        )}
-                      </>
-                    );
-                  })()}
                   <span
                     className="rounded border px-1 py-px text-[7.5px] tracking-[0.04em]"
                     style={{ color: TEXT_MUTED, borderColor: "var(--border)" }}

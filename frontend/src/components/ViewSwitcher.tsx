@@ -2,15 +2,11 @@
 
 import { TRUST_TIER_META } from "@/lib/types";
 
-export type CanvasView = "graph" | "report" | "sources" | "dashboard";
+export type CanvasView = "graph" | "report";
 
-// Dashboard stays a real view (?view=dashboard) but is not an alpha tab.
-// The page renders a separate Stats control so a phone-width Discord open
-// is not a four-tab squeeze.
 const VIEWS: { id: CanvasView; label: string; icon: string }[] = [
   { id: "graph", label: "Graph", icon: "◉" },
-  { id: "report", label: "Report", icon: "¶" },
-  { id: "sources", label: "Sources", icon: "↗" },
+  { id: "report", label: "Dossier", icon: "¶" },
 ];
 
 // Active-tab gold = verified gold; sourced from the one token table.

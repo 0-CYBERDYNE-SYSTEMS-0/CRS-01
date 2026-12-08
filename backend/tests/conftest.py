@@ -25,32 +25,16 @@ def scratch_stores(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "CRS_PROVIDER_CACHE_PATH", str(tmp_path / "provider_cache.db")
     )
-    # Phase B: keep the entire suite network-free by default. Archive
-    # discovery and full-page fetching are opt-in; Phase B tests enable
-    # them explicitly and monkeypatch the fetch/cache layers.
-    monkeypatch.setenv("CRS_PAGE_FETCH_ENABLED", "false")
-    monkeypatch.setenv("CRS_WAYBACK_CDX_ENABLED", "false")
-    monkeypatch.setenv("CRS_INTERNET_ARCHIVE_ENABLED", "false")
-    # Issue #9: the System One decision engine is opt-in. Off by default so
-    # the whole suite stays network-free and exercises the deterministic
-    # fallback (which is the always-available path anyway). Tests that need
-    # the model path monkeypatch the adapter directly.
-    monkeypatch.setenv("CRS_DECISION_ENABLED", "false")
     if os.environ.get("CRS_LIVE_TESTS", "").strip() not in ("1", "true", "yes"):
         for _var in (
+            "CRS_LLM_API_KEY",
+            "CRS_LLM_BASE_URL",
+            "CRS_LLM_MODEL",
             "OPENAI_API_KEY",
             "OPENROUTER_API_KEY",
-            "PERPLEXITY_API_KEY",
-            "TAVILY_API_KEY",
             "SEARXNG_URL",
             "SEARXNG_ENGINES",
             "SEARXNG_AUTH_HEADER",
-            "JEV_API_KEY",
-            "JEV_BASE_URL",
-            "CRS_LLM_BASE_URL",
-            "CRS_LLM_MODEL",
-            "CRS_DECISION_BASE_URL",
-            "CRS_DECISION_MODEL",
         ):
             monkeypatch.delenv(_var, raising=False)
     from src.ingestion.research import orchestrator as research_orchestrator

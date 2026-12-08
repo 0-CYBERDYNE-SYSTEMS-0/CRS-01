@@ -10,10 +10,8 @@ import type {
   EvidenceResponse,
   ConflictsResponse,
   StageInfo,
-  GraphStats,
   StrainNodeResponse,
   QuarantineResponse,
-  ResearchRunsResponse,
 } from "./types";
 
 // Same-origin by default: next.config.ts rewrites /api/v1/* and /health to
@@ -144,18 +142,10 @@ export async function fetchEdgeEvidence(
             // Archived copy of the source when one was captured; null means
             // exactly "no capture on record", never "we didn't check".
             waybackUrl: o.wayback_url ?? null,
-            // Source provenance (Phase B) — snake_case or camelCase, or null.
+            // Source provenance — snake_case or camelCase, or null.
             sourceKind: o.source_kind ?? o.sourceKind ?? null,
             authorHandle: o.author_handle ?? o.authorHandle ?? null,
             publishedAt: o.published_at ?? o.publishedAt ?? null,
-            // System One advisory verdicts (Issue #9) — snake_case or
-            // camelCase, or null when no decision engine ran. Advisory
-            // only: they never affect trust tiers.
-            signalScore: o.signal_score ?? o.signalScore ?? null,
-            signalGrade: o.signal_grade ?? o.signalGrade ?? null,
-            relationClass: o.relation_class ?? o.relationClass ?? null,
-            decisionModel: o.decision_model ?? o.decisionModel ?? null,
-            echoFlag: o.echo_flag ?? o.echoFlag ?? null,
           })
         ),
       })
@@ -185,10 +175,6 @@ export async function fetchConflicts(
         child: c.child ?? slug,
         childName: c.child_name ?? c.childName ?? "",
         summary: c.summary ?? "",
-        // Advisory conflict category (Issue #9) — null when no engine ran.
-        conflictClass: c.conflict_class ?? c.conflictClass ?? null,
-        conflictRationale: c.conflict_rationale ?? c.conflictRationale ?? null,
-        decisionModel: c.decision_model ?? c.decisionModel ?? null,
         tuples: (Array.isArray(c.tuples) ? c.tuples : []).map(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           (t: any) => ({
@@ -205,12 +191,6 @@ export async function fetchConflicts(
                 title: s.title ?? "",
                 engine: s.engine ?? "",
                 observedAt: s.observed_at ?? s.observedAt ?? 0,
-                // System One advisory verdicts (Issue #9).
-                signalScore: s.signal_score ?? s.signalScore ?? null,
-                signalGrade: s.signal_grade ?? s.signalGrade ?? null,
-                relationClass: s.relation_class ?? s.relationClass ?? null,
-                decisionModel: s.decision_model ?? s.decisionModel ?? null,
-                echoFlag: s.echo_flag ?? s.echoFlag ?? null,
               })
             ),
           })
@@ -341,16 +321,6 @@ export async function searchStrains(
 }
 
 // ---------------------------------------------------------------------------
-// Knowledge-base stats — powers the Dashboard overview tab
-// ---------------------------------------------------------------------------
-
-export async function fetchGraphStats(): Promise<GraphStats> {
-  const res = await fetch(`${API_BASE}/graph/stats`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`Graph stats failed: ${res.status}`);
-  return res.json();
-}
-
-// ---------------------------------------------------------------------------
 // Deep research — fan out across providers, extract lineage, return graph
 // ---------------------------------------------------------------------------
 
@@ -430,31 +400,4 @@ export async function fetchResearchByStrain(
     throw new Error(`Research by-strain failed: ${res.status}`);
   }
   return res.json();
-}
-
-export async function fetchResearchRuns(
-  limit: number = 20
-): Promise<ResearchRunsResponse> {
-  const res = await fetch(`${API_BASE}/research/runs?limit=${limit}`, {
-    cache: "no-store",
-  });
-  if (!res.ok) throw new Error(`Research runs fetch failed: ${res.status}`);
-  const d = await res.json();
-  // Backend returns snake_case; normalize to camelCase for the frontend.
-  return {
-    total: d.total ?? 0,
-    runs: (Array.isArray(d.runs) ? d.runs : []).map(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (r: any) => ({
-        id: r.id ?? "",
-        query: r.query ?? "",
-        startedAt: r.started_at ?? 0,
-        completedAt: r.completed_at ?? 0,
-        providersUsed: Array.isArray(r.providers_used) ? r.providers_used : [],
-        sourcesCount: r.sources_count ?? 0,
-        claimsCount: r.claims_count ?? 0,
-        error: r.error ?? null,
-      })
-    ),
-  };
 }

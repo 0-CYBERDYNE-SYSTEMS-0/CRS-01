@@ -74,14 +74,6 @@ class LineageClaim:
     # parent display-name → female|male|parent. Only filled when the
     # excerpt states the role explicitly; never inferred from order.
     parent_roles: Dict[str, str] = field(default_factory=dict)
-    # System One advisory annotations (see decision_engine.py). These are
-    # ordering/shading signals only: they never gate a KB write and never
-    # influence claim_tier()/recompute(). A grade is a hint, not a truth.
-    signal_score: Optional[float] = None
-    signal_grade: Optional[str] = None
-    relation_class: Optional[str] = None
-    echo_flag: Optional[bool] = None
-    decision_model: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -97,11 +89,6 @@ class LineageClaim:
             "extra_parents": self.extra_parents,
             "tier": self.tier,
             "parent_roles": self.parent_roles,
-            "signal_score": self.signal_score,
-            "signal_grade": self.signal_grade,
-            "relation_class": self.relation_class,
-            "echo_flag": self.echo_flag,
-            "decision_model": self.decision_model,
         }
 
 

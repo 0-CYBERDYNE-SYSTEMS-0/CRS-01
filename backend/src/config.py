@@ -15,9 +15,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _ENV_FILE = _PROJECT_ROOT / ".env"
 
 # Populate os.environ from the .env file so every module that reads raw
-# env vars (e.g. ingestion/research/providers.py, llm_extractor.py) sees
-# TAVILY_API_KEY / PERPLEXITY_API_KEY / OPENAI_API_KEY. Real process env
-# vars win (load_dotenv does not override by default).
+# env vars (e.g. providers.py, llm_extractor.py) sees SEARXNG_URL and
+# CRS_LLM_*. Real process env vars win (load_dotenv does not override).
 load_dotenv(_ENV_FILE)
 
 
