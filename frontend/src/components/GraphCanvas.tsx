@@ -4,9 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   TRUST_TIER_META,
+  dedupeClaimNodes,
   getTrustTierColor,
   getTrustTierLabel,
-  isSubjectClaimNode,
   nodeKindLabel,
   subjectHasLineage,
   type TrustTier,
@@ -344,18 +344,9 @@ export function computeWheelData(
   const placements = new Map<string, PolarPlacement>();
   const buckets = bucketNodes(response.nodes, response, showDisagreements);
 
-  // Cap the claims bucket: subject's own claims FIRST, then highest
-  // confidence, id as deterministic tiebreaker — so depth-2 neighbors
-  // never crowd the subject's own lineage claims off the wheel.
-  const ranked = [...buckets.claim].sort((a, b) => {
-    const sa = isSubjectClaimNode(a, response) ? 0 : 1;
-    const sb = isSubjectClaimNode(b, response) ? 0 : 1;
-    if (sa !== sb) return sa - sb;
-    return (
-      (b.data.confidence ?? 0.5) - (a.data.confidence ?? 0.5) ||
-      a.id.localeCompare(b.id)
-    );
-  });
+  // Cap & deduplicate the claims bucket: subject's own claims FIRST, collapse
+  // case-variant/identical claim strings, then highest confidence.
+  const ranked = dedupeClaimNodes(buckets.claim, response);
   const hiddenClaims = Math.max(0, ranked.length - WHEEL_CLAIM_LIMIT);
   buckets.claim = ranked.slice(0, WHEEL_CLAIM_LIMIT);
 

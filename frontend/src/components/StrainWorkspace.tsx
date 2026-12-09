@@ -248,6 +248,19 @@ function WorkspaceInner() {
         if (cancelled) return;
         setNeighborhood(r);
         setNeighborhoodOutage(null);
+        // Sync direct ?strain=<slug> loads to the human-readable display name
+        // in the search bar instead of showing a raw slug like "gmo".
+        const centerNode = r.nodes.find((n) => n.id === r.center_node_id);
+        const centerDisplay = String(centerNode?.data.name ?? centerNode?.label ?? "").trim();
+        if (centerDisplay) {
+          setSearchValue((prev) => {
+            const p = prev.trim().toLowerCase();
+            if (p && (p === activeStrain.trim().toLowerCase() || p === r.slug.toLowerCase())) {
+              return centerDisplay;
+            }
+            return prev;
+          });
+        }
         // Hydrate ledger research claims for loaded KB strains too so
         // SubjectRail never falsely displays "No web research runs yet".
         fetchResearchByStrain(r.slug)

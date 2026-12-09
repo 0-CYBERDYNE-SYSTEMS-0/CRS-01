@@ -222,13 +222,21 @@ export default function NodeDetailCard({
                       {u}
                     </span>
                   )}
-                  {domain && (
+                  {domain ? (
                     <span
                       className="shrink-0 rounded border px-1.5 py-0.5 text-[8px] tracking-[0.04em]"
                       style={{ color: TEXT_MUTED, borderColor: BORDER }}
                       title={`Source domain: ${domain}`}
                     >
                       {domain}
+                    </span>
+                  ) : (
+                    <span
+                      className="shrink-0 rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.04em]"
+                      style={{ color: TEXT_FAINT, borderColor: BORDER }}
+                      title="Provider-synthesized answer — does not count toward domain consensus"
+                    >
+                      AI synthesis
                     </span>
                   )}
                 </div>
@@ -525,7 +533,11 @@ function EvidenceExpander({
           (q) => q.parent === target.parentSlug || q.rawParentSlug === target.parentSlug
         )
       : [];
-  const domains = new Set(observations.map((o) => sourceDomain(o.sourceUrl)));
+  // Always use backend's canonical independent domain count (synthesized
+  // tavily:// / perplexity:// pseudo-URLs never count as a domain).
+  const domainCount =
+    edge?.domainCount ??
+    new Set(observations.map((o) => sourceDomain(o.sourceUrl)).filter(Boolean)).size;
 
   return (
     <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/40">
@@ -576,7 +588,7 @@ function EvidenceExpander({
               {observations.length > 0 && (
                 <div className="mb-2 text-[9px] uppercase tracking-[0.12em]" style={{ color: TEXT_FAINT }}>
                   {observations.length} observation{observations.length === 1 ? "" : "s"} from{" "}
-                  {domains.size} domain{domains.size === 1 ? "" : "s"}
+                  {domainCount} independent domain{domainCount === 1 ? "" : "s"}
                 </div>
               )}
               {observations.length === 0 ? (

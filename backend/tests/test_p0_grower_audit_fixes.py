@@ -549,3 +549,67 @@ class TestBreederCorpusAuditP05Fixes:
             "it is Princess x P.94",
             "Cinderella 99 is not simply Jack Herer x Shiva Skunk; it is Princess x P.94.",
         )
+
+    def test_spaced_cut_query_chem_d_does_not_fuzzy_match_chemdawg_or_chem91(self, client):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Chemdawg")
+            kb.upsert_strain(conn, "Chemdog 91")
+        matches = client.get("/api/v1/graph/strains/search?q=Chem%20D").json()["matches"]
+        assert matches == [], f"Chem D must not falsely match sibling cuts: {matches}"
+
+    def test_recompute_updates_lineage_claim_trust_tier_to_consensus(self, client):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Brazilian Sativa")
+            kb.upsert_strain(conn, "South Indian Indica")
+        kb.merge_research_run({
+            "query": "White Widow",
+            "run_id": "ww-claim-tier",
+            "started_at": 1724000000,
+            "completed_at": 1724000001,
+            "providers_used": ["t"],
+            "sources_visited": [],
+            "lineage_claims": [
+                {
+                    "child": "White Widow",
+                    "parent_a": "Brazilian Sativa",
+                    "parent_b": "South Indian Indica",
+                    "source_url": "https://allbud.com/strains/white-widow",
+                    "source_title": "AllBud",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Brazilian Sativa × South Indian Indica",
+                    "confidence": 0.75,
+                },
+                {
+                    "child": "White Widow",
+                    "parent_a": "Brazilian Sativa",
+                    "parent_b": "South Indian Indica",
+                    "source_url": "https://en.wikipedia.org/wiki/White_Widow_(cannabis)",
+                    "source_title": "Wikipedia",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Brazilian Sativa × South Indian Indica",
+                    "confidence": 0.8,
+                },
+            ],
+            "strain_meta": {},
+        })
+        hood = client.get("/api/v1/graph/strains/white-widow/neighborhood?depth=1").json()
+        claim_tiers = [n["data"]["trust_tier"] for n in hood["nodes"] if n["type"] == "Claim"]
+        assert claim_tiers and all(t == "COMMUNITY_CONSENSUS" for t in claim_tiers)
+
+    def test_wikipedia_veterinary_runt_with_breeding_word_is_filtered_out(self):
+        kept = ResearchOrchestrator._filter_cannabis_results(
+            [
+                ProviderResult(
+                    title="Runt",
+                    url="https://en.wikipedia.org/wiki/Runt",
+                    snippet="A runt is a small animal in a litter; selective breeding affects size.",
+                    source="wikipedia",
+                ),
+            ],
+            is_subject=True,
+        )
+        assert kept == []

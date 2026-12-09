@@ -31,10 +31,10 @@ export default function SuggestionChips({
               key={s.slug}
               type="button"
               onClick={() => onSelect(s.slug)}
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] transition-colors ${
+              className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] transition-colors ${
                 isActive
-                  ? "border-[var(--accent)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                  : "border-[var(--border)] bg-transparent text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+                  ? "border-[var(--accent)] bg-[var(--accent)]/15 font-medium text-[var(--text-primary)]"
+                  : "border-[var(--border)] bg-transparent text-[var(--text-muted)] hover:border-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
               <span

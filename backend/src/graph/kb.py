@@ -835,6 +835,13 @@ def recompute(conn: sqlite3.Connection) -> None:
                     "UPDATE strains SET trust_tier='ANECDOTAL', confidence=0.0 WHERE slug=?",
                     (slug,),
                 )
+            child_spellings = {slug} | {s for s, c in amap.items() if c == slug}
+            c_ph = ",".join("?" * len(child_spellings))
+            conn.execute(
+                f"UPDATE claims SET trust_tier='ANECDOTAL' "
+                f"WHERE child_slug IN ({c_ph}) AND type='LINEAGE' AND NOT quarantined",
+                tuple(child_spellings),
+            )
             continue
         if any(e["agreement"] == "disagreement" for e in edges):
             tier = "CONTRADICTED"
@@ -857,6 +864,15 @@ def recompute(conn: sqlite3.Connection) -> None:
                 "UPDATE strains SET trust_tier=?, confidence=? WHERE slug=?",
                 (tier, round(conf, 3), slug),
             )
+        # Keep non-quarantined LINEAGE claim rows aligned with the child's
+        # machine-derived agreement tier (never VERIFIED — human-only).
+        child_spellings = {slug} | {s for s, c in amap.items() if c == slug}
+        c_ph = ",".join("?" * len(child_spellings))
+        conn.execute(
+            f"UPDATE claims SET trust_tier=? "
+            f"WHERE child_slug IN ({c_ph}) AND type='LINEAGE' AND NOT quarantined",
+            (tier, *child_spellings),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2331,30 +2347,44 @@ def search_strains(q: str, limit: int = 8) -> Dict[str, Any]:
         return {"query": q, "matches": []}
     with connect() as conn:
         rows = conn.execute("SELECT * FROM strains").fetchall()
+    has_space = " " in needle
+    trailing_single = has_space and len(needle.rsplit(" ", 1)[-1]) == 1
     scored: List[Tuple[int, Dict[str, Any]]] = []
     for r in rows:
         aliases = _parse_aliases_json(
             r["aliases_json"] if "aliases_json" in r.keys() else None
         )
-        candidates = [r["name"] or "", r["slug"], *aliases]
-        folded = [_fold_search(c) for c in candidates if c]
+        primary_folded = [_fold_search(c) for c in (r["name"] or "", r["slug"]) if c]
+        alias_folded = [_fold_search(a) for a in aliases if a]
+        all_folded = [*primary_folded, *alias_folded]
         score = 0
         if any(
             (needle and sp == needle)
             or (needle_compact and cp == needle_compact)
-            for sp, cp in folded
+            for sp, cp in all_folded
         ):
             score = 3
         elif any(
             (needle and sp.startswith(needle))
-            or (len(needle_compact) >= 2 and cp.startswith(needle_compact))
-            for sp, cp in folded
+            or (not has_space and len(needle_compact) >= 2 and cp.startswith(needle_compact))
+            for sp, cp in primary_folded
+        ) or any(
+            (
+                needle
+                and (
+                    (sp == needle or sp.startswith(needle + " "))
+                    if trailing_single
+                    else sp.startswith(needle)
+                )
+            )
+            or (not has_space and len(needle_compact) >= 2 and cp.startswith(needle_compact))
+            for sp, cp in alias_folded
         ):
             score = 2
         elif any(
-            (needle and needle in sp)
-            or (len(needle_compact) >= 3 and needle_compact in cp)
-            for sp, cp in folded
+            (needle and (not trailing_single) and needle in sp)
+            or (not has_space and len(needle_compact) >= 3 and needle_compact in cp)
+            for sp, cp in all_folded
         ):
             score = 1
         if score > 0:

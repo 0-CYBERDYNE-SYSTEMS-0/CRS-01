@@ -336,9 +336,16 @@ def run_hygiene() -> dict[str, int]:
                 )
                 counts["summaries_cleaned"] += 1
 
-        # 7. Drop dead empty-host SearXNG redirector URLs & off-topic Wikipedia 'Runt'.
+        # 7. Drop dead empty-host SearXNG redirector URLs & off-topic Wikipedia 'Runt*' pages.
         c_src = conn.execute(
-            "DELETE FROM sources WHERE url LIKE 'http:///%' OR url='https://en.wikipedia.org/wiki/Runt'"
+            "DELETE FROM sources WHERE url LIKE 'http:///%' "
+            "OR url IN ("
+            "  'https://en.wikipedia.org/wiki/Runt',"
+            "  'https://en.wikipedia.org/wiki/Runt_(2020_film)',"
+            "  'https://en.wikipedia.org/wiki/Runt_(album)',"
+            "  'https://en.wikipedia.org/wiki/Runtime_system',"
+            "  'https://en.wikipedia.org/wiki/Runtown'"
+            ")"
         )
         counts["bad_sources_removed"] += c_src.rowcount
 

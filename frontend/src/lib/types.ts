@@ -516,6 +516,10 @@ export function unwrapArchiveUrl(url: string, maxDepth = 5): string {
 
 export function sourceDomain(url: string): string {
   const raw = (url || "").trim();
+  // Provider-synthesized pseudo-URLs (tavily://answer/..., perplexity://...)
+  // are never web domains — return "" so callers never render "answer" or
+  // count them toward independent domains.
+  if (!isSafeHttpUrl(raw)) return "";
   const hostnameOf = (candidate: string): string | null => {
     try {
       const host = new URL(candidate).hostname.toLowerCase();
@@ -529,7 +533,7 @@ export function sourceDomain(url: string): string {
   // really captured. Fail closed to "" rather than let it masquerade as
   // web.archive.org / archive.org.
   if (unwrapArchiveOnce(unwrapped) !== unwrapped) return "";
-  return hostnameOf(unwrapped) ?? hostnameOf(raw) ?? raw;
+  return hostnameOf(unwrapped) ?? hostnameOf(raw) ?? "";
 }
 
 /** Strip raw scraped Markdown heading prefixes ("## Key Takeaways ") and
@@ -571,4 +575,39 @@ export function subjectHasLineage(response: NeighborhoodResponse): boolean {
   return response.edges.some(
     (e) => e.type === "CHILD_OF" && e.source === response.center_node_id
   );
+}
+
+/** Deduplicate identical/case-variant Claim nodes (e.g. "GMO = ..." vs "gmo = ...",
+ * or 3 identical neighbor claims for Jack Herer), keeping subject claims first,
+ * then properly-capitalized strings, then highest confidence. */
+export function dedupeClaimNodes(
+  claims: NeighborhoodNode[],
+  response: NeighborhoodResponse
+): NeighborhoodNode[] {
+  const ranked = [...claims].sort((a, b) => {
+    const sa = isSubjectClaimNode(a, response) ? 0 : 1;
+    const sb = isSubjectClaimNode(b, response) ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    const va = String(a.data.value ?? a.label ?? "").trim();
+    const vb = String(b.data.value ?? b.label ?? "").trim();
+    const ca = /^[A-Z]/.test(va) ? 0 : 1;
+    const cb = /^[A-Z]/.test(vb) ? 0 : 1;
+    if (ca !== cb) return ca - cb;
+    return (
+      (b.data.confidence ?? 0.5) - (a.data.confidence ?? 0.5) ||
+      a.id.localeCompare(b.id)
+    );
+  });
+  const seen = new Set<string>();
+  const out: NeighborhoodNode[] = [];
+  for (const c of ranked) {
+    const key = String(c.data.value ?? c.label ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
 }

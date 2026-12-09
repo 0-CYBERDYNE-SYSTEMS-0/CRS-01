@@ -35,12 +35,23 @@ export default function SearchAutocomplete({
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastQueryRef = useRef<string>("");
 
+  const fold = (s: string) =>
+    s.trim().toLowerCase().replace(/[-_'’\s]+/g, " ");
+  const hasExactMatch = matches.some((m) => {
+    const qf = fold(value);
+    return (
+      qf.length > 0 &&
+      (fold(m.name) === qf || fold(m.slug) === qf)
+    );
+  });
+
   // ── Debounced search whenever the input changes ─────────────────────
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
     const q = value.trim();
     if (q.length === 0) {
       setMatches([]);
+      setActiveIndex(-1);
       setLoading(false);
       return;
     }
@@ -51,7 +62,14 @@ export default function SearchAutocomplete({
       searchStrains(q, 6)
         .then((r) => {
           setMatches(r.matches);
-          setActiveIndex(r.matches.length > 0 ? 0 : -1);
+          const qf = fold(q);
+          const exactIdx = r.matches.findIndex(
+            (m) => fold(m.name) === qf || fold(m.slug) === qf
+          );
+          // Only pre-select a suggestion on an exact match; partial matches
+          // stay selectable via ArrowDown/click so hitting Enter on a distinct
+          // cut like "Chem D" researches it directly rather than hijacking.
+          setActiveIndex(exactIdx >= 0 ? exactIdx : -1);
         })
         .catch(() => {
           setMatches([]);
@@ -155,26 +173,6 @@ export default function SearchAutocomplete({
             </div>
           )}
 
-          {!loading && matches.length === 0 && (
-            <button
-              type="button"
-              role="option"
-              aria-selected="false"
-              onClick={() => {
-                onSubmit(value);
-                setOpen(false);
-              }}
-              className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-[var(--bg-deep)]"
-            >
-              <span className="text-[var(--text-muted)]">
-                No matches for <span className="text-[var(--text-primary)]">{`"${value}"`}</span>
-              </span>
-              <span className="text-[10px] uppercase tracking-[0.08em] text-[var(--accent)]">
-                Try anyway →
-              </span>
-            </button>
-          )}
-
           {matches.map((m, i) => (
             <button
               key={m.slug}
@@ -213,6 +211,28 @@ export default function SearchAutocomplete({
               </span>
             </button>
           ))}
+
+          {!loading && !hasExactMatch && value.trim().length > 0 && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={false}
+              onClick={() => {
+                onSubmit(value.trim());
+                setOpen(false);
+              }}
+              className="flex w-full cursor-pointer items-center justify-between border-t border-[var(--border)] px-3 py-2 text-left text-xs first:border-t-0 hover:bg-[var(--bg-deep)]"
+            >
+              <span className="truncate text-[var(--text-muted)]">
+                Research{" "}
+                <span className="text-[var(--text-primary)]">{`"${value.trim()}"`}</span>{" "}
+                on the open web
+              </span>
+              <span className="ml-2 shrink-0 text-[10px] uppercase tracking-[0.08em] text-[var(--accent)]">
+                Search →
+              </span>
+            </button>
+          )}
         </div>
       )}
     </div>

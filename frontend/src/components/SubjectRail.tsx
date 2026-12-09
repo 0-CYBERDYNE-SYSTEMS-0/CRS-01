@@ -4,6 +4,7 @@ import { WHEEL_CLAIM_LIMIT } from "@/components/GraphCanvas";
 import ConflictsPanel from "@/components/ConflictsPanel";
 import {
   cleanSummaryText,
+  dedupeClaimNodes,
   getTrustTierColor,
   isSubjectClaimNode,
   subjectHasLineage,
@@ -65,19 +66,15 @@ export default function SubjectRail({
   const domainCount =
     response.stats.independent_domains ?? fallbackDomains.size;
 
-  // Scope TOP CLAIMS to the subject strain itself — depth-2 neighbor claims
-  // stay out of the subject's claim list so they never bury Conflicts below
-  // the fold.
+  // Scope TOP CLAIMS to the subject strain itself and collapse identical /
+  // case-variant assertions so duplicates never clutter the rail.
   const allClaims = response.nodes.filter((n) => n.type === "Claim");
-  const subjectClaims = allClaims.filter((c) => isSubjectClaimNode(c, response));
+  const subjectClaims = dedupeClaimNodes(
+    allClaims.filter((c) => isSubjectClaimNode(c, response)),
+    response
+  );
   const totalClaimCount = subjectClaims.length;
-  const topClaims = [...subjectClaims]
-    .sort(
-      (a, b) =>
-        (b.data.confidence ?? 0.5) - (a.data.confidence ?? 0.5) ||
-        a.id.localeCompare(b.id)
-    )
-    .slice(0, WHEEL_CLAIM_LIMIT);
+  const topClaims = subjectClaims.slice(0, WHEEL_CLAIM_LIMIT);
 
   return (
     <div className="flex h-full flex-col overflow-y-auto">

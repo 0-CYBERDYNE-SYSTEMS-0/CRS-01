@@ -284,10 +284,15 @@ class ResearchOrchestrator:
             kept: List[ProviderResult] = [
                 r
                 for r in results
-                if _looks_like_cannabis(r.title or "", None, r.snippet or "")
+                if (
+                    _looks_strongly_cannabis(r.title or "", r.snippet or "")
+                    if r.source == "wikipedia"
+                    else _looks_like_cannabis(r.title or "", None, r.snippet or "")
+                )
             ]
             if not kept and results:
-                kept = [results[0]]
+                non_wiki = [r for r in results if r.source != "wikipedia"]
+                kept = [non_wiki[0]] if non_wiki else []
         else:
             kept = [
                 r
