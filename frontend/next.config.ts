@@ -4,6 +4,8 @@ const BACKEND = process.env.BACKEND_ORIGIN ?? "http://127.0.0.1:8000";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // Allow Tailscale Serve / LAN hostnames during `next dev` without cross-origin warnings/blocks.
+  allowedDevOrigins: ["*.ts.net", "scrims-macbook-air.taild6023a.ts.net"],
   // Live multi-provider research + Wayback/forum fetches can exceed Next's
   // default 30s proxy socket timeout. Give /api/v1/* rewrites up to 3 min.
   experimental: {
