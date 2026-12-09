@@ -405,6 +405,7 @@ class ResearchOrchestrator:
             # appends — failures included — so the audit trace has no
             # blind spots. Stamp is best-effort: the cache is disposable
             # and must never block the ledger write.
+            run.completed_at = int(time.time())
             try:
                 self._stamp_cache_usage(run, before_cache)
             except Exception:
@@ -415,7 +416,8 @@ class ResearchOrchestrator:
             logger.exception("ResearchOrchestrator failed")
             run.error = str(e)
         finally:
-            run.completed_at = int(time.time())
+            if not run.completed_at:
+                run.completed_at = int(time.time())
             if not persisted:
                 # The happy path already wrote the row; research that blew
                 # up mid-flight still gets one (with its error attached).
@@ -490,7 +492,6 @@ class ResearchOrchestrator:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
                         results.append(r)
-                        run.sources_visited.append(_source_row(r))
             except Exception as e:
                 logger.warning(
                     "Provider %s failed for %s: %s", provider.name, query, e
@@ -512,11 +513,12 @@ class ResearchOrchestrator:
                     if r.url and r.url not in self._urls_seen:
                         self._urls_seen.add(r.url)
                         results.append(r)
-                        run.sources_visited.append(_source_row(r))
 
-        # Drop off-topic hits (e.g. citrus pages for a parent named 'Grapefruit').
-        # Subject query keeps a fallback hit; recursed parents filter strictly.
+        # Drop off-topic hits (e.g. Wikipedia "Runt" veterinary page or citrus
+        # pages for 'Grapefruit') BEFORE recording sources_visited or raw dumps.
         results = self._filter_cannabis_results(results, is_subject=depth == 0)
+        for r in results:
+            run.sources_visited.append(_source_row(r))
 
         # Persist raw responses.
         if run.raw_dir:

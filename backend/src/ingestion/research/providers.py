@@ -231,8 +231,16 @@ class SearXNGProvider:
         for r in (data.get("results") or [])[:limit]:
             if not isinstance(r, dict):
                 continue
-            url = r.get("url") or ""
+            url = (r.get("url") or "").strip()
             if not url:
+                continue
+            # Reject malformed/empty-host SearXNG proxy URLs (e.g. http:///go/v1/...)
+            # so they never pollute domain consensus or persist dead links.
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            if parsed.scheme not in ("http", "https") or not (parsed.hostname or "").strip():
                 continue
             results.append(
                 ProviderResult(
