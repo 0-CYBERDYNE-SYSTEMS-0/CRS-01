@@ -3,8 +3,12 @@
 import { WHEEL_CLAIM_LIMIT } from "@/components/GraphCanvas";
 import ConflictsPanel from "@/components/ConflictsPanel";
 import {
+  cleanSummaryText,
   getTrustTierColor,
+  isSubjectClaimNode,
+  subjectHasLineage,
   type NeighborhoodResponse,
+  type PendingParentEntry,
 } from "@/lib/types";
 
 // =============================================================================
@@ -19,10 +23,12 @@ export default function SubjectRail({
   researching,
   claimCount,
   claimSource,
+  pendingForStrain = [],
   onOpenReport,
   onReview,
   onDeepen,
   onSelect,
+  onOpenPending,
   onDataChanged,
 }: {
   response: NeighborhoodResponse;
@@ -30,34 +36,42 @@ export default function SubjectRail({
   researching: boolean;
   claimCount: number;
   claimSource: string;
+  pendingForStrain?: PendingParentEntry[];
   onOpenReport: () => void;
   onReview: () => void;
   onDeepen: () => void;
   onSelect: (id: string) => void;
+  onOpenPending?: (childSlug: string) => void;
   onDataChanged?: () => void;
 }) {
   const center = response.nodes.find((n) => n.id === response.center_node_id);
   const name = center?.data.name ?? center?.label ?? strain;
   const tier = center?.data.trust_tier as SubjectRailTier | undefined;
+  const hasLineage = subjectHasLineage(response);
   const color = tier ? getTrustTierColor(tier) : "var(--accent)";
-  const conf = Math.round((center?.data.confidence ?? 0.5) * 100);
+  const conf = Math.round((center?.data.confidence ?? 0) * 100);
   const origin = (center?.data.origin as string) || "";
-  const summary = (center?.data.summary as string) || "";
+  const summary = cleanSummaryText((center?.data.summary as string) || "");
 
   const contradicted = tier === "CONTRADICTED";
   const hasDisagreements = response.edges.some(
-    (e) => e.data?.agreement === "disagreement"
+    (e) => e.source === response.center_node_id && e.data?.agreement === "disagreement"
   );
 
-  const engines = new Set<string>();
+  const fallbackDomains = new Set<string>();
   for (const e of response.edges) {
-    for (const d of e.data?.source_domains ?? []) engines.add(d);
+    for (const d of e.data?.source_domains ?? []) fallbackDomains.add(d);
   }
-  // Audit drill-down: when the subject's verdict is CONTRADICTED — or any
-  // edge disagrees — expose WHO says WHAT straight in the rail.
+  const domainCount =
+    response.stats.independent_domains ?? fallbackDomains.size;
+
+  // Scope TOP CLAIMS to the subject strain itself — depth-2 neighbor claims
+  // stay out of the subject's claim list so they never bury Conflicts below
+  // the fold.
   const allClaims = response.nodes.filter((n) => n.type === "Claim");
-  const totalClaimCount = allClaims.length;
-  const topClaims = [...allClaims]
+  const subjectClaims = allClaims.filter((c) => isSubjectClaimNode(c, response));
+  const totalClaimCount = subjectClaims.length;
+  const topClaims = [...subjectClaims]
     .sort(
       (a, b) =>
         (b.data.confidence ?? 0.5) - (a.data.confidence ?? 0.5) ||
@@ -76,12 +90,16 @@ export default function SubjectRail({
       <div className="flex-1 px-5 py-4">
         {/* Identity */}
         <div className="mb-1 flex flex-wrap items-center gap-2">
-          {tier && (
+          {hasLineage && tier ? (
             <span
               className="rounded border px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em]"
-              style={{ color, borderColor: `${tier ? getTrustTierColor(tier) : ""}60` }}
+              style={{ color, borderColor: `${getTrustTierColor(tier)}60` }}
             >
-              {tier ? tier.replace("_", " ").toLowerCase() : ""}
+              {tier.replace("_", " ").toLowerCase()}
+            </span>
+          ) : (
+            <span className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[8px] uppercase tracking-[0.06em] text-[var(--text-muted)]">
+              no lineage yet
             </span>
           )}
           {origin && (
@@ -111,10 +129,12 @@ export default function SubjectRail({
           <div className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--bg-deep)]">
             <div
               className="h-full rounded-full"
-              style={{ width: `${conf}%`, background: color }}
+              style={{ width: `${hasLineage ? conf : 0}%`, background: color }}
             />
           </div>
-          <span className="text-[11px] tabular-nums text-[var(--text-muted)]">{conf}%</span>
+          <span className="text-[11px] tabular-nums text-[var(--text-muted)]">
+            {hasLineage ? `${conf}%` : "—"}
+          </span>
         </div>
 
         {summary && (
@@ -127,7 +147,7 @@ export default function SubjectRail({
         <div className="mb-4 grid grid-cols-3 gap-2">
           <RailStat label="Nodes" value={String(response.stats.node_count)} />
           <RailStat label="Depth" value={String(response.depth)} />
-          <RailStat label="Domains" value={String(engines.size)} />
+          <RailStat label="Domains" value={String(domainCount)} />
         </div>
 
         {/* Actions */}
@@ -211,6 +231,47 @@ export default function SubjectRail({
                   {String(c.data.value ?? c.label).length > 44 ? "…" : ""}
                 </button>
               ))}
+            </div>
+          </div>
+        )}
+
+        {/* Candidate parents held by the unresolved-parent gate */}
+        {pendingForStrain.length > 0 && (
+          <div className="mt-4 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/5 p-3.5">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-[9px] uppercase tracking-[0.14em] text-[var(--accent)]">
+                Pending parents ({pendingForStrain.length})
+              </span>
+              {onOpenPending && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPending(response.slug)}
+                  className="cursor-pointer rounded-md border border-[var(--accent)]/50 px-2 py-0.5 text-[9.5px] uppercase tracking-[0.08em] text-[var(--accent)] hover:bg-[var(--accent)]/15"
+                >
+                  Review queue →
+                </button>
+              )}
+            </div>
+            <p className="mb-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+              Observed on the web, held out of the graph until approved or aliased:
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {pendingForStrain.slice(0, 6).map((p) => (
+                <span
+                  key={p.parentSlug}
+                  className="rounded-full border border-[var(--border)] bg-[var(--bg-deep)] px-2 py-0.5 text-[10px] text-[var(--text-primary)]"
+                >
+                  {p.parentName}
+                  <span className="ml-1 text-[9px] text-[var(--text-faint)]">
+                    ({p.observationCount})
+                  </span>
+                </span>
+              ))}
+              {pendingForStrain.length > 6 && (
+                <span className="self-center text-[10px] text-[var(--text-faint)]">
+                  +{pendingForStrain.length - 6} more
+                </span>
+              )}
             </div>
           </div>
         )}

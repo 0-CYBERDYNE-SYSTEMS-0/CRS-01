@@ -1,51 +1,61 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { submitResearch, submitStrainReview } from "@/lib/api-client";
+import {
+  fetchEdgeEvidence,
+  quarantineObservation,
+  submitResearch,
+  submitStrainReview,
+} from "@/lib/api-client";
 import { formatDate, relativeTime } from "@/lib/time";
 import {
   CURATABLE_TIERS,
   TRUST_TIER_META,
+  cleanSummaryText,
   getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
   isPrimaryHistorySource,
   isSafeHttpUrl,
   sourceDomain,
+  subjectHasLineage,
   type TrustTier,
   type NeighborhoodResponse,
   type NeighborhoodNode,
   type LineageClaim,
+  type EvidenceResponse,
+  type PendingParentEntry,
 } from "@/lib/types";
+import ConflictsPanel from "@/components/ConflictsPanel";
 import {
   computeWheelData,
+  confidenceToRadius,
   WHEEL_CX,
   WHEEL_CY,
-  WHEEL_R_MAX,
-  WHEEL_R_MIN,
 } from "@/components/GraphCanvas";
 
 // =============================================================================
-// ReportView — the research dossier as a full-width editorial page.
-// Cream paper on a darker desk, EB Garamond at readable sizes, an
-// evidence-grounded lead (verbatim, attributed), a reader-facing stat band,
-// lineage statements grouped into distinct accounts (with conflicts shown as
-// conflicts), and claim-by-claim provenance with source links.
+// ReportView — the research dossier as a full-width dark botanical sheet.
+// Dark mode only (AGENTS.md): deep moss desk, botanical folio surface, EB
+// Garamond editorial typography, server-aligned stats and conflicts, and full
+// per-observation quarantine/restore provenance.
 // =============================================================================
 
-// Desk + paper palette (intentional print theming — no tier colors in here;
-// the gold accent IS the verified gold, sourced from the one token table).
-const DESK = "#E7DFCC";
-const PAPER = "#F6F2E8";
-const PAPER_EDGE = "#C8C0AC";
-const INK = "#1F2A22";
-const INK_SOFT = "#2A3A2E";
-const INK_MUTED = "#5A6B5F";
-const INK_FAINT = "#8B9A8E";
-const GOLD_DIM = "#8B6914";
-const TEAL = "#1F7872";
+// Dark botanical dossier tokens — no tier hexes hardcoded here; all four tier
+// colors flow exclusively through TRUST_TIER_META / getTrustTierColor.
+const DESK = "#0B1E16";
+const PAPER = "#12241B";
+const CARD_BG = "#183024";
+const PAPER_EDGE = "#2A4A3A";
+const INK = "#EDE6D8";
+const INK_SOFT = "#D3CFC2";
+const INK_MUTED = "#8B9A8E";
+const INK_FAINT = "#6B7E71";
+const GOLD_DIM = "#C9A13B";
+const TEAL = TRUST_TIER_META.COMMUNITY_CONSENSUS.color;
 const ACCENT = TRUST_TIER_META.VERIFIED.color;
+const DANGER = TRUST_TIER_META.CONTRADICTED.color;
 
 const SERIF = "var(--font-eb-garamond), 'EB Garamond', Georgia, serif";
 const SANS = "var(--font-inter), Inter, sans-serif";
@@ -69,7 +79,7 @@ function MiniWheel({
       onClick={onClick}
       title="Open the interactive graph"
       className="group block w-full cursor-pointer rounded-xl border p-3 text-left transition-shadow hover:shadow-lg"
-      style={{ borderColor: PAPER_EDGE, background: "#FBF8F0" }}
+      style={{ borderColor: PAPER_EDGE, background: CARD_BG }}
     >
       <svg
         viewBox={`${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`}
@@ -80,10 +90,10 @@ function MiniWheel({
           <circle
             key={v}
             cx={WHEEL_CX} cy={WHEEL_CY}
-            r={WHEEL_R_MIN + v * (WHEEL_R_MAX - WHEEL_R_MIN)}
+            r={confidenceToRadius(v)}
             fill="none"
             stroke={PAPER_EDGE}
-            strokeOpacity={0.6}
+            strokeOpacity={0.65}
             strokeDasharray="1 4"
           />
         ))}
@@ -97,7 +107,7 @@ function MiniWheel({
               <rect
                 x={p.x - 10} y={p.y - 6}
                 width={20} height={12} rx={3.5}
-                fill="#F6F2E8" stroke={color} strokeWidth={1.6}
+                fill={PAPER} stroke={color} strokeWidth={1.6}
               />
             </g>
           );
@@ -112,8 +122,8 @@ function MiniWheel({
         </text>
       </svg>
       <div
-        className="mt-1 text-center text-[9px] uppercase tracking-[0.18em] transition-colors group-hover:text-[#1F2A22]"
-        style={{ color: INK_FAINT, fontFamily: SANS }}
+        className="mt-1 text-center text-[9px] uppercase tracking-[0.18em] transition-colors group-hover:text-[var(--text-primary)]"
+        style={{ color: INK_MUTED, fontFamily: SANS }}
       >
         Open interactive graph →
       </div>
@@ -159,13 +169,15 @@ function CuratedBadge({ note, tier }: { note?: string | null; tier?: TrustTier |
 function CurateControl({
   slug,
   currentTier,
+  isCurated,
   onDataChanged,
 }: {
   slug: string;
   currentTier: TrustTier;
+  isCurated: boolean;
   onDataChanged?: () => void;
 }) {
-  const [tier, setTier] = useState<string>("");
+  const [tier, setTier] = useState<string>(isCurated ? "" : "VERIFIED");
   const [note, setNote] = useState("");
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -194,14 +206,14 @@ function CurateControl({
   return (
     <details className="relative" style={{ fontFamily: SANS }}>
       <summary
-        className="cursor-pointer select-none rounded-lg border px-3 py-1.5 text-[9.5px] uppercase tracking-[0.14em] transition-colors hover:bg-[#FBF8F0]"
+        className="cursor-pointer select-none rounded-lg border px-3 py-1.5 text-[9.5px] uppercase tracking-[0.14em] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
         style={{ borderColor: PAPER_EDGE, color: INK_MUTED }}
       >
         Curate
       </summary>
       <div
-        className="absolute left-0 top-full z-20 mt-1.5 w-[260px] rounded-xl border p-3 shadow-lg"
-        style={{ background: "#FBF8F0", borderColor: PAPER_EDGE }}
+        className="absolute left-0 top-full z-20 mt-1.5 w-[270px] rounded-xl border p-3 shadow-2xl"
+        style={{ background: CARD_BG, borderColor: PAPER_EDGE }}
       >
         <div className="mb-1.5 text-[8.5px] uppercase tracking-[0.14em]" style={{ color: INK_FAINT }}>
           Human review of {slug}
@@ -212,10 +224,12 @@ function CurateControl({
             setTier(e.target.value);
             setApplied(false);
           }}
-          className="mb-2 w-full cursor-pointer rounded-md border bg-white px-2 py-1.5 text-[11px]"
-          style={{ borderColor: PAPER_EDGE, color: INK }}
+          className="mb-2 w-full cursor-pointer rounded-md border px-2 py-1.5 text-[11px]"
+          style={{ borderColor: PAPER_EDGE, color: INK, background: PAPER }}
         >
-          <option value="">Clear review — re-derive from evidence</option>
+          {isCurated && (
+            <option value="">Clear review — re-derive from evidence</option>
+          )}
           {CURATABLE_TIERS.map((t) => (
             <option key={t} value={t}>
               {getTrustTierLabel(t)}
@@ -229,20 +243,24 @@ function CurateControl({
           maxLength={2000}
           rows={2}
           placeholder="Why? Shown as the curation provenance."
-          className="mb-2 w-full resize-none rounded-md border px-2 py-1.5 text-[11px]"
-          style={{ borderColor: PAPER_EDGE, color: INK, background: "white" }}
+          className="mb-2 w-full resize-none rounded-md border px-2 py-1.5 text-[11px] placeholder:text-[var(--text-faint)]"
+          style={{ borderColor: PAPER_EDGE, color: INK, background: PAPER }}
         />
         <button
           type="button"
           onClick={handleApply}
-          disabled={applying || (tier !== "" && tier === currentTier && !note.trim())}
+          disabled={
+            applying ||
+            (tier === "" && !isCurated) ||
+            (tier !== "" && isCurated && tier === currentTier && !note.trim())
+          }
           className="w-full cursor-pointer rounded-md px-2 py-1.5 text-[9.5px] font-semibold uppercase tracking-[0.12em] transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
           style={{ background: ACCENT, color: "#0F2A1F", border: "none" }}
         >
           {applying ? "Applying…" : tier === "" ? "Clear review" : "Apply review"}
         </button>
         {error && (
-          <div className="mt-1.5 text-[10px]" style={{ color: "#B3261E" }}>
+          <div className="mt-1.5 text-[10px]" style={{ color: DANGER }}>
             {error}
           </div>
         )}
@@ -322,10 +340,15 @@ function groupKey(child: string, parents: string[]): string {
   return `${normKey(child)}::${parents.map(normKey).sort().join("§")}`;
 }
 
-function groupLineageClaims(claims: NeighborhoodNode[]): {
+function groupLineageClaims(
+  claims: NeighborhoodNode[],
+  aliasDisplayMap: Map<string, string>
+): {
   groups: LineageGroup[];
   malformed: NeighborhoodNode[];
 } {
+  const canonicalize = (token: string): string =>
+    aliasDisplayMap.get(normKey(token)) ?? token;
   const byKey = new Map<string, LineageGroup>();
   const malformed: NeighborhoodNode[] = [];
   for (const c of claims) {
@@ -334,16 +357,20 @@ function groupLineageClaims(claims: NeighborhoodNode[]): {
       malformed.push(c);
       continue;
     }
-    const key = groupKey(parsed.child, parsed.parents);
+    const childDisplay = canonicalize(parsed.child);
+    const parentDisplays = Array.from(
+      new Set(parsed.parents.map(canonicalize))
+    );
+    const key = groupKey(childDisplay, parentDisplays);
     const existing = byKey.get(key);
     if (existing) {
       existing.claims.push(c);
     } else {
       byKey.set(key, {
         key,
-        child: parsed.child,
-        parents: parsed.parents,
-        assertion: `${parsed.child ? `${parsed.child} = ` : ""}${parsed.parents.join(" × ")}`,
+        child: childDisplay,
+        parents: parentDisplays,
+        assertion: `${childDisplay ? `${childDisplay} = ` : ""}${parentDisplays.join(" × ")}`,
         claims: [c],
         sourceUrls: [],
         best: c,
@@ -534,7 +561,7 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
   return (
     <article
       className="flex flex-col rounded-xl border p-5"
-      style={{ borderColor: PAPER_EDGE, background: "#FBF8F0" }}
+      style={{ borderColor: PAPER_EDGE, background: CARD_BG }}
     >
       <div className="mb-2.5 flex items-center justify-between gap-3">
         <span className="text-[9px] uppercase tracking-[0.14em]" style={{ color: INK_FAINT, fontFamily: SANS }}>
@@ -590,19 +617,67 @@ function ProvenanceCardView({ card, index }: { card: ProvenanceCard; index: numb
 
 export default function ReportView({
   response,
+  pendingForStrain = [],
   onBack,
+  onOpenPending,
   onDataChanged,
 }: {
   response: NeighborhoodResponse;
+  pendingForStrain?: PendingParentEntry[];
   onBack: () => void;
+  onOpenPending?: (childSlug: string) => void;
   onDataChanged?: () => void;
 }) {
   const [deepenClaims, setDeepenClaims] = useState<LineageClaim[] | null>(null);
   const [deepening, setDeepening] = useState(false);
+  const [evidenceData, setEvidenceData] = useState<EvidenceResponse | null>(null);
+  const [evidenceBusyKey, setEvidenceBusyKey] = useState<string | null>(null);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
+
+  const loadEvidence = useCallback(() => {
+    fetchEdgeEvidence(response.slug, { includeQuarantined: true })
+      .then(setEvidenceData)
+      .catch(() => setEvidenceData(null));
+  }, [response.slug]);
+
+  useEffect(() => {
+    loadEvidence();
+  }, [loadEvidence, response.cached_at]);
+
+  const handleObservationQuarantine = async (
+    childSlug: string,
+    parentSlug: string,
+    sourceUrl: string,
+    quarantined: boolean
+  ) => {
+    if (
+      quarantined &&
+      !window.confirm(
+        "Quarantine this observation? It stays on file but is excluded from all consensus math, and tiers re-derive without it."
+      )
+    ) {
+      return;
+    }
+    const key = `${childSlug}|${parentSlug}|${sourceUrl}`;
+    setEvidenceBusyKey(key);
+    setEvidenceError(null);
+    try {
+      await quarantineObservation(childSlug, parentSlug, sourceUrl, quarantined);
+      loadEvidence();
+      onDataChanged?.();
+    } catch (e: unknown) {
+      setEvidenceError(
+        e instanceof Error ? e.message : "Could not update observation"
+      );
+    } finally {
+      setEvidenceBusyKey(null);
+    }
+  };
 
   const center = response.nodes.find((n) => n.id === response.center_node_id);
   const name = center?.data.name ?? center?.label ?? response.slug;
-  const summary = (center?.data.summary as string) || "";
+  const hasLineage = subjectHasLineage(response);
+  const summary = cleanSummaryText((center?.data.summary as string) || "");
   const summarySourceUrl = String(
     (center?.data.summary_source_url as string | null | undefined) ?? ""
   ).trim();
@@ -656,17 +731,39 @@ export default function ReportView({
     }
   }
   const totalEdges = greenEdges + amberEdges + redEdges;
-  // Reader-meaningful sources count: the backend's DISTINCT claim source
-  // URLs; falls back to the edge-domain count when the field is absent.
-  const sourcesConsulted = response.stats.sources_consulted ?? engines.size;
+  // Use the backend's unified URL/domain counts (derived from the exact same
+  // deduplicated URL set across edges + claims) so independentDomains <= sourcesConsulted
+  // ALWAYS holds and matches SubjectRail.
+  const independentDomains =
+    response.stats.independent_domains ?? engines.size;
+  const sourcesConsulted = Math.max(
+    independentDomains,
+    response.stats.sources_consulted ?? engines.size
+  );
+
+  // Build canonical alias→display map from KB strain nodes in the neighborhood
+  // so spellings like "GSC" and "Girl Scout Cookies" group cleanly together.
+  const aliasDisplayMap = new Map<string, string>();
+  for (const n of response.nodes) {
+    if (n.type !== "Strain") continue;
+    const display = String(n.data.name ?? n.label ?? n.id);
+    aliasDisplayMap.set(normKey(n.id), display);
+    aliasDisplayMap.set(normKey(display), display);
+    for (const a of (n.data.aliases as string[] | undefined) ?? []) {
+      aliasDisplayMap.set(normKey(a), display);
+    }
+  }
 
   const claimNodes = claimNodesRaw;
   const lineageClaims = claimNodes.filter((c) => (c.data.type as string) === "LINEAGE");
   const otherClaims = claimNodes.filter((c) => (c.data.type as string) !== "LINEAGE");
 
-  // Group near-duplicate lineage assertions into distinct parent-set
+  // Group alias-equivalent lineage assertions into distinct parent-set
   // accounts (display-layer only — the claims table is untouched).
-  const { groups: allParsedGroups, malformed: malformedParsed } = groupLineageClaims(lineageClaims);
+  const { groups: allParsedGroups, malformed: malformedParsed } = groupLineageClaims(
+    lineageClaims,
+    aliasDisplayMap
+  );
   // Display-level demotion: a group asserting a generic phrase where a
   // strain name should be (e.g. "together plants × relevant characteristics",
   // scraped from a crop-science article) stays on record but is not
@@ -695,8 +792,18 @@ export default function ReportView({
   // Subject rows speak the canonical display name, however the claim's
   // child field was cased when extracted ("gmo" → "GMO").
   for (const g of subjectGroups) g.assertion = `${name} = ${g.parents.join(" × ")}`;
-  // 2+ distinct parent sets asserted for the subject = conflicting accounts.
-  const conflictingAccounts = subjectGroups.length >= 2;
+  // Conflict authority is the BACKEND's derived agreement — never raw-string
+  // spelling differences (a COMMUNITY_CONSENSUS strain cannot simultaneously
+  // claim "conflicting accounts").
+  const subjectDisagrees =
+    subjectTier === "CONTRADICTED" ||
+    response.edges.some(
+      (e) =>
+        e.type === "CHILD_OF" &&
+        e.source === response.center_node_id &&
+        e.data?.agreement === "disagreement"
+    );
+  const conflictingAccounts = subjectDisagrees;
   // Other strains' assertions stay on record but out of the subject's way —
   // the dossier is the subject's; neighbors collapse into one disclosure.
   const relatedGroups = lineageGroups.filter((g) => !subjectKeys.has(normKey(g.child)));
@@ -731,14 +838,17 @@ export default function ReportView({
   ];
 
   // Reader stat band — every number traceable to API fields.
+  const directParentCount = response.edges.filter(
+    (e) => e.type === "CHILD_OF" && e.source === response.center_node_id
+  ).length;
   const statBand: Array<{ value: number | string; label: string; color: string }> = [
-    { value: subjectGroups.length, label: "Parent sets recorded", color: GOLD_DIM },
+    { value: directParentCount, label: "Parents on file", color: GOLD_DIM },
     ...(conflictingAccounts
-      ? [{ value: subjectGroups.length, label: "Conflicting accounts", color: getTrustTierColor("CONTRADICTED") }]
+      ? [{ value: "Disputed", label: "Lineage status", color: DANGER }]
       : []),
     { value: sourcesConsulted, label: "Sources consulted", color: TEAL },
-    { value: engines.size, label: "Independent domains", color: INK_SOFT },
-    { value: `${subjectPct}%`, label: "Subject confidence", color: INK },
+    { value: independentDomains, label: "Independent domains", color: INK_SOFT },
+    { value: hasLineage ? `${subjectPct}%` : "—", label: "Subject confidence", color: INK },
     // Verified is human-only and stays unmentioned until it exists.
     ...(verified > 0 ? [{ value: verified, label: "Verified", color: ACCENT }] : []),
   ];
@@ -773,6 +883,7 @@ export default function ReportView({
     try {
       const r = await submitResearch(name, 2, 30);
       setDeepenClaims(r.run.lineage_claims);
+      onDataChanged?.();
     } catch {
       setDeepenClaims([]);
     } finally {
@@ -788,7 +899,7 @@ export default function ReportView({
           <button
             type="button"
             onClick={onBack}
-            className="cursor-pointer rounded-lg border px-3.5 py-1.5 text-[10.5px] uppercase tracking-[0.12em] transition-colors hover:bg-[#F6F2E8]"
+            className="cursor-pointer rounded-lg border px-3.5 py-1.5 text-[10.5px] uppercase tracking-[0.12em] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
             style={{ borderColor: PAPER_EDGE, color: INK_MUTED, fontFamily: SANS, background: "transparent" }}
           >
             ← Back to graph
@@ -896,16 +1007,26 @@ export default function ReportView({
                 >
                   {deepening ? "Searching the open web…" : "Deepen research"}
                 </button>
-                <TierChip tier={subjectTier} />
+                {hasLineage ? (
+                  <TierChip tier={subjectTier} />
+                ) : (
+                  <span
+                    className="inline-flex items-center rounded-full border px-2 py-0.5 text-[9px] font-medium uppercase tracking-[0.08em]"
+                    style={{ color: INK_MUTED, borderColor: PAPER_EDGE, fontFamily: SANS }}
+                  >
+                    No lineage yet
+                  </span>
+                )}
                 {isCurated && (
                   <CuratedBadge note={curatedNote} tier={curatedTier} />
                 )}
                 <span className="text-[11px] tabular-nums" style={{ color: INK_MUTED, fontFamily: SANS }}>
-                  subject confidence {subjectPct}%
+                  {hasLineage ? `subject confidence ${subjectPct}%` : "no lineage observations yet"}
                 </span>
                 <CurateControl
                   slug={response.slug}
                   currentTier={subjectTier}
+                  isCurated={isCurated}
                   onDataChanged={onDataChanged}
                 />
               </div>
@@ -985,8 +1106,8 @@ export default function ReportView({
                 {sourcesConsulted > 0 && (
                   <>
                     This dossier draws on {sourcesConsulted} consulted source{sourcesConsulted === 1 ? "" : "s"}
-                    {engines.size > 0
-                      ? ` across ${engines.size} independent domain${engines.size === 1 ? "" : "s"}`
+                    {independentDomains > 0
+                      ? ` across ${independentDomains} independent domain${independentDomains === 1 ? "" : "s"}`
                       : ""}
                     .
                   </>
@@ -1062,47 +1183,28 @@ export default function ReportView({
                 </details>
               )}
 
-              {/* Conflicting parent sets — the honest conflict story. */}
+              {/* Conflicting parent sets — derived from backend raw observations,
+                  with inline quarantine controls. */}
               {conflictingAccounts && (
                 <div id="conflicts" className="mt-10">
                   <h3
                     className="mb-1 text-[10.5px] uppercase tracking-[0.2em]"
-                    style={{ color: getTrustTierColor("CONTRADICTED"), fontFamily: SANS }}
+                    style={{ color: DANGER, fontFamily: SANS }}
                   >
                     Conflicting accounts
                   </h3>
                   <p className="mb-4" style={{ color: INK_MUTED, fontFamily: SERIF, fontSize: 14, fontStyle: "italic" }}>
                     Sources assert different parent sets for {name}. Every account is kept on
-                    record — no account is treated as the truth.
+                    record — quarantine bad observations below to re-derive consensus.
                   </p>
-                  <div className="flex flex-col gap-3">
-                    {subjectGroups.map((g, i) => (
-                      <div
-                        key={g.key}
-                        className="flex flex-wrap items-baseline gap-x-4 gap-y-1 rounded-xl border p-4"
-                        style={{ borderColor: PAPER_EDGE, background: "#FBF8F0" }}
-                      >
-                        <span
-                          className="text-[9px] uppercase tracking-[0.14em]"
-                          style={{ color: getTrustTierColor("CONTRADICTED"), fontFamily: SANS }}
-                        >
-                          Account {String.fromCharCode(65 + i)}
-                        </span>
-                        <span style={{ fontFamily: SERIF, fontSize: 19, fontStyle: "italic", color: INK }}>
-                          {g.parents.join(" × ")}
-                        </span>
-                        <span className="ml-auto flex items-center gap-3">
-                          <span className="text-[11px] tabular-nums" style={{ color: INK_MUTED, fontFamily: SANS }}>
-                            {g.sourceUrls.length} source{g.sourceUrls.length === 1 ? "" : "s"}
-                          </span>
-                          <TierChip tier={g.best.data.trust_tier as TrustTier} />
-                          <span className="text-[11px] tabular-nums" style={{ color: INK_MUTED, fontFamily: SANS }}>
-                            {Math.round(((g.best.data.confidence as number | undefined) ?? 0.5) * 100)}%
-                          </span>
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                  <ConflictsPanel
+                    slug={response.slug}
+                    strainName={name}
+                    onDataChanged={() => {
+                      loadEvidence();
+                      onDataChanged?.();
+                    }}
+                  />
                 </div>
               )}
 
@@ -1152,14 +1254,179 @@ export default function ReportView({
             )}
           </section>
 
+          {/* ── Candidate parents waiting in the gate ─────────── */}
+          {pendingForStrain.length > 0 && (
+            <section className="mt-10 rounded-xl border p-5" style={{ borderColor: `${ACCENT}55`, background: CARD_BG }}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-[11px] uppercase tracking-[0.22em]" style={{ color: ACCENT, fontFamily: SANS }}>
+                  Candidate parents awaiting review ({pendingForStrain.length})
+                </h2>
+                {onOpenPending && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPending(response.slug)}
+                    className="cursor-pointer rounded-lg border px-3 py-1 text-[10px] uppercase tracking-[0.12em] hover:opacity-85"
+                    style={{ borderColor: ACCENT, color: ACCENT, fontFamily: SANS, background: "transparent" }}
+                  >
+                    Open review queue →
+                  </button>
+                )}
+              </div>
+              <p className="mt-2 text-[13px] italic" style={{ color: INK_MUTED, fontFamily: SERIF }}>
+                Public sources cited these parent names for {name}, but the KB has never seen them as standalone cultivars yet. Approve real parents or alias spelling variants in the queue.
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {pendingForStrain.map((p) => (
+                  <span
+                    key={p.parentSlug}
+                    className="rounded-full border px-2.5 py-1 text-[11px]"
+                    style={{ borderColor: PAPER_EDGE, background: PAPER, color: INK, fontFamily: SANS }}
+                  >
+                    {p.parentName}{" "}
+                    <span style={{ color: INK_FAINT }}>({p.observationCount} obs)</span>
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* ── Raw edge observations & quarantine/restore audit ─ */}
+          {evidenceData && (evidenceData.edges.length > 0 || (evidenceData.quarantinedObservations?.length ?? 0) > 0) && (
+            <section id="observations" className="mt-12">
+              <h2 className="mb-2 text-[11px] uppercase tracking-[0.22em]" style={{ color: GOLD_DIM, fontFamily: SANS }}>
+                Raw parent observations &amp; curation
+              </h2>
+              <p className="mb-5" style={{ color: INK_MUTED, fontFamily: SERIF, fontSize: 14, fontStyle: "italic" }}>
+                Every raw observation row behind {name}&apos;s parent edges. Quarantine bad extractions on any tier — raw rows stay on file and can be restored anytime.
+              </p>
+              {evidenceError && (
+                <div className="mb-4 rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: `${DANGER}66`, color: DANGER, fontFamily: SANS }}>
+                  {evidenceError}
+                </div>
+              )}
+              <div className="flex flex-col gap-4">
+                {evidenceData.edges.map((edge) => (
+                  <div
+                    key={edge.parent}
+                    className="rounded-xl border p-4"
+                    style={{ borderColor: PAPER_EDGE, background: CARD_BG }}
+                  >
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <div style={{ fontFamily: SERIF, fontSize: 19, fontStyle: "italic", color: INK }}>
+                        {name} → {edge.parentName}
+                      </div>
+                      <span className="text-[10px] uppercase tracking-[0.12em]" style={{ color: INK_MUTED, fontFamily: SANS }}>
+                        {edge.observations.length} obs · {edge.domainCount} domain{edge.domainCount === 1 ? "" : "s"} · {edge.agreement ?? "uncomputed"}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-2">
+                      {edge.observations.map((obs, oi) => {
+                        const key = `${response.slug}|${edge.parent}|${obs.sourceUrl}`;
+                        return (
+                          <div
+                            key={`${obs.sourceUrl}-${oi}`}
+                            className="flex flex-wrap items-start justify-between gap-3 border-t pt-2 first:border-t-0 first:pt-0"
+                            style={{ borderColor: PAPER_EDGE }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[12.5px] italic leading-relaxed" style={{ color: INK_SOFT, fontFamily: SERIF }}>
+                                {obs.excerpt ? `“${obs.excerpt}”` : "No excerpt recorded"}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[10.5px]" style={{ color: INK_FAINT, fontFamily: SANS }}>
+                                {isSafeHttpUrl(obs.sourceUrl) ? (
+                                  <a
+                                    href={obs.sourceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="underline underline-offset-2"
+                                    style={{ color: GOLD_DIM }}
+                                  >
+                                    {sourceDomain(obs.sourceUrl)}
+                                  </a>
+                                ) : (
+                                  <span>{obs.sourceUrl}</span>
+                                )}
+                                <span>· {obs.engine || "web"} · {Math.round(obs.confidence * 100)}% · {relativeTime(obs.observedAt)}</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={evidenceBusyKey === key}
+                              onClick={() =>
+                                handleObservationQuarantine(response.slug, edge.parent, obs.sourceUrl, true)
+                              }
+                              className="shrink-0 cursor-pointer rounded-md border px-2.5 py-1 text-[9.5px] uppercase tracking-[0.1em] disabled:opacity-50"
+                              style={{ borderColor: `${DANGER}55`, color: DANGER, fontFamily: SANS, background: "transparent" }}
+                            >
+                              {evidenceBusyKey === key ? "…" : "Quarantine"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {(evidenceData.quarantinedObservations?.length ?? 0) > 0 && (
+                <details className="mt-6 rounded-xl border p-4" style={{ borderColor: PAPER_EDGE, background: PAPER }}>
+                  <summary
+                    className="cursor-pointer text-[10.5px] uppercase tracking-[0.16em]"
+                    style={{ color: INK_MUTED, fontFamily: SANS }}
+                  >
+                    Quarantined observations on file ({evidenceData.quarantinedObservations?.length ?? 0}) — inspect or restore
+                  </summary>
+                  <div className="mt-3 flex flex-col gap-2.5">
+                    {(evidenceData.quarantinedObservations ?? []).map((q, qi) => {
+                      const key = `${q.childSlug}|${q.rawParentSlug}|${q.sourceUrl}`;
+                      return (
+                        <div
+                          key={`${q.rawParentSlug}-${q.sourceUrl}-${qi}`}
+                          className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3"
+                          style={{ borderColor: PAPER_EDGE, background: CARD_BG }}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[11px] font-medium" style={{ color: INK, fontFamily: SANS }}>
+                              Parent: {q.parentName}{" "}
+                              <span style={{ color: INK_FAINT }}>
+                                ({q.quarantineReason ?? "human-quarantined"})
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[12px] italic" style={{ color: INK_MUTED, fontFamily: SERIF }}>
+                              {q.excerpt ? `“${q.excerpt}”` : "No excerpt"}
+                            </div>
+                            <div className="mt-0.5 text-[10px]" style={{ color: INK_FAINT, fontFamily: SANS }}>
+                              {sourceDomain(q.sourceUrl)} · {relativeTime(q.observedAt)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={evidenceBusyKey === key}
+                            onClick={() =>
+                              handleObservationQuarantine(q.childSlug, q.rawParentSlug, q.sourceUrl, false)
+                            }
+                            className="shrink-0 cursor-pointer rounded-md border px-2.5 py-1 text-[9.5px] uppercase tracking-[0.1em] disabled:opacity-50"
+                            style={{ borderColor: `${TEAL}66`, color: TEAL, fontFamily: SANS, background: "transparent" }}
+                          >
+                            {evidenceBusyKey === key ? "…" : "Restore"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
+              )}
+            </section>
+          )}
+
           {/* ── Colophon ───────────────────────────────────────── */}
           <div
             className="mt-14 border-t pt-5 text-[9.5px] uppercase tracking-[0.16em]"
             style={{ borderColor: PAPER_EDGE, color: INK_FAINT, fontFamily: SANS }}
           >
-            Compiled by CRS-01 · {engines.size} {engines.size === 1 ? "domain" : "domains"} · {totalEdges} {totalEdges === 1 ? "edge" : "edges"} · depth {response.depth} ·
+            Compiled by CRS-01 · {independentDomains} {independentDomains === 1 ? "domain" : "domains"} · {totalEdges} {totalEdges === 1 ? "edge" : "edges"} · depth {response.depth} ·
             tiers: verified = human curated · community = 2+ domains agree · anecdotal = single source ·
-            red = contradicted · graph reading guide: radial distance encodes confidence, edge color marks source agreement
+            red = contradicted · graph reading guide: outer ring = 40%, higher confidence pulls inward, edge color marks source agreement
           </div>
         </div>
       </div>

@@ -3,11 +3,14 @@
 import { useState, useCallback, useEffect, useRef, Suspense, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import {
+  fetchGraphStats,
   fetchHealth,
   fetchNeighborhood,
+  fetchPendingParents,
   fetchResearchByStrain,
   submitResearch,
   listStrains,
+  type ResearchSource,
   type StrainListItem,
   type StrainSearchMatch,
   type ResearchSubmitResponse,
@@ -16,6 +19,7 @@ import {
 } from "@/lib/api-client";
 import GraphCanvas from "@/components/GraphCanvas";
 import NodeDetailCard from "@/components/NodeDetailCard";
+import PendingParentsDrawer from "@/components/PendingParentsDrawer";
 import ReportView from "@/components/ReportView";
 import ResearchingPanel from "@/components/ResearchingPanel";
 import SearchAutocomplete from "@/components/SearchAutocomplete";
@@ -25,8 +29,10 @@ import ViewSwitcher, { type CanvasView } from "@/components/ViewSwitcher";
 import MethodologyDrawer from "@/components/MethodologyDrawer";
 import SubjectRail from "@/components/SubjectRail";
 import type {
+  GraphStatsResponse,
   HealthStatus,
   LineageClaim,
+  PendingParentsResponse,
   StageInfo,
   NeighborhoodResponse,
   TrustTier,
@@ -35,6 +41,28 @@ import { getTrustTierColor, getTrustTierLabel } from "@/lib/types";
 
 const DEFAULT_STRAIN = "gmo";
 const SUGGESTION_LIMIT = 6;
+
+/** Pick clean, grower-useful strains for the toolbar TRY chips — prefer
+ * VERIFIED / COMMUNITY_CONSENSUS and non-contradicted strains with evidence
+ * over broken/0-confidence/contradicted entries. */
+function selectCleanSuggestions(items: StrainListItem[]): StrainListItem[] {
+  const rank = (s: StrainListItem): number => {
+    if (s.trust_tier === "VERIFIED") return 0;
+    if (s.trust_tier === "COMMUNITY_CONSENSUS") return 1;
+    if (s.trust_tier === "ANECDOTAL" && s.confidence > 0) return 2;
+    if (s.trust_tier === "CONTRADICTED") return 4;
+    return 3;
+  };
+  const clean = items.filter(
+    (s) =>
+      !s.slug.includes("--") &&
+      !/^(as-|of-|related-|different-|two-dog|cookietype|u-v-w|y-z)/i.test(s.slug)
+  );
+  const pool = clean.length >= SUGGESTION_LIMIT ? clean : items;
+  return [...pool]
+    .sort((a, b) => rank(a) - rank(b) || b.confidence - a.confidence || a.name.localeCompare(b.name))
+    .slice(0, SUGGESTION_LIMIT);
+}
 
 // =============================================================================
 // StrainWorkspace — the interactive CRS-01 workspace (client component).
@@ -93,6 +121,15 @@ function WorkspaceInner() {
 
   // ── Methodology drawer (the "?" beside the view tabs) ──────────────
   const [methodologyOpen, setMethodologyOpen] = useState(false);
+
+  // ── Pending-parent gate drawer + live count ────────────────────────
+  const [pendingDrawerOpen, setPendingDrawerOpen] = useState(false);
+  const [pendingChildFilter, setPendingChildFilter] = useState<string | null>(null);
+  const [pendingData, setPendingData] = useState<PendingParentsResponse | null>(null);
+
+  // ── System health popover (⚙ button) ───────────────────────────────
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [graphStats, setGraphStats] = useState<GraphStatsResponse | null>(null);
 
   // Phone sheet for the strain rail. Desktop keeps the rail in the column;
   // below md the same body opens from the peek bar (and on node select).
@@ -154,6 +191,7 @@ function WorkspaceInner() {
   // Claims speak the ONE research lineage-claim shape, whether they came
   // from a live run or the ledger's by-strain read.
   const [researchClaims, setResearchClaims] = useState<LineageClaim[] | null>(null);
+  const [researchSources, setResearchSources] = useState<ResearchSource[]>([]);
   const [researching, setResearching] = useState(false);
   const [researchError, setResearchError] = useState<string | null>(null);
   const [researchProvider, setResearchProvider] = useState<string | null>(null);
@@ -181,6 +219,7 @@ function WorkspaceInner() {
   // ── Reset research + selection state when strain changes ─────────
   useEffect(() => {
     setResearchClaims(null);
+    setResearchSources([]);
     setResearching(false);
     // Clear the in-flight guard too, so a new strain can start research
     // immediately instead of being blocked by the previous strain's run.
@@ -209,6 +248,20 @@ function WorkspaceInner() {
         if (cancelled) return;
         setNeighborhood(r);
         setNeighborhoodOutage(null);
+        // Hydrate ledger research claims for loaded KB strains too so
+        // SubjectRail never falsely displays "No web research runs yet".
+        fetchResearchByStrain(r.slug)
+          .then((r2) => {
+            if (cancelled) return;
+            if (r2.claims && r2.claims.length > 0) {
+              setResearchClaims((prev) =>
+                prev && prev.length > 0 ? prev : r2.claims.map((row) => row.claim)
+              );
+              setResearchFromLedger((prev) => prev || true);
+              setResearchProvider((prev) => prev ?? "ledger");
+            }
+          })
+          .catch(() => { /* best-effort */ });
       })
       .catch((e: NeighborhoodFetchError) => {
         if (cancelled) return;
@@ -263,7 +316,7 @@ function WorkspaceInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeStrain, kbVersion]);
 
-  // ── Fetch health on mount ──────────────────────────────────────────
+  // ── Fetch health + graph stats on mount & refresh ──────────────────
   useEffect(() => {
     fetchHealth()
       .then(setHealthStatus)
@@ -274,15 +327,31 @@ function WorkspaceInner() {
           timestamp: new Date().toISOString(),
         })
       );
-  }, []);
+    fetchGraphStats().then(setGraphStats).catch(() => {});
+  }, [kbVersion]);
 
-  // ── Fetch suggestion chips on mount ────────────────────────────────
+  // ── Fetch pending-parent review queue count ────────────────────────
   useEffect(() => {
     let cancelled = false;
-    listStrains(50, 0)
+    fetchPendingParents(200)
+      .then((r) => {
+        if (!cancelled) setPendingData(r);
+      })
+      .catch(() => {
+        if (!cancelled) setPendingData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [kbVersion]);
+
+  // ── Fetch suggestion chips on mount & refresh ──────────────────────
+  useEffect(() => {
+    let cancelled = false;
+    listStrains(80, 0)
       .then((r) => {
         if (cancelled) return;
-        setSuggestions(r.items.slice(0, SUGGESTION_LIMIT));
+        setSuggestions(selectCleanSuggestions(r.items));
       })
       .catch(() => {
         if (!cancelled) setSuggestions([]);
@@ -290,7 +359,7 @@ function WorkspaceInner() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [kbVersion]);
 
   // ── Esc closes the node detail card ────────────────────────────────
   useEffect(() => {
@@ -318,6 +387,7 @@ function WorkspaceInner() {
       setResearching(true);
       setResearchError(null);
       setResearchClaims(null);
+      setResearchSources([]);
       setResearchProvider(null);
       setResearchStages(null);
 
@@ -334,6 +404,8 @@ function WorkspaceInner() {
       // renders — no mapping, no second format. A missing tier falls
       // back to ANECDOTAL at render time; the frontend never re-derives.
       setResearchClaims(run.lineage_claims);
+      setResearchSources(run.sources_visited ?? []);
+      setResearchFromLedger(false);
 
       setResearchProvider(run.providers_used.join("+"));
       setResearchStages(run.stages || []);
@@ -350,11 +422,16 @@ function WorkspaceInner() {
         setNeighborhoodError(`Research completed — ${run.lineage_claims.length} claims, but no graph could be built`);
       }
 
-      // Refresh suggestion chips so the new strain appears.
-      listStrains(50, 0)
+      // Refresh suggestion chips & pending counts so new evidence appears.
+      listStrains(80, 0)
         .then((r) => {
           if (isStale()) return;
-          setSuggestions(r.items.slice(0, SUGGESTION_LIMIT));
+          setSuggestions(selectCleanSuggestions(r.items));
+        })
+        .catch(() => {});
+      fetchPendingParents(200)
+        .then((r) => {
+          if (!isStale()) setPendingData(r);
         })
         .catch(() => {});
     } catch (e: unknown) {
@@ -382,17 +459,29 @@ function WorkspaceInner() {
     [searchValue]
   );
 
-  const handleSuggestion = useCallback((slug: string) => {
-    setSearchValue(slug);
-    setActiveStrain(slug);
-  }, []);
+  const handleSuggestion = useCallback(
+    (slug: string) => {
+      const found = suggestions?.find((s) => s.slug === slug);
+      setSearchValue(found?.name ?? slug);
+      setActiveStrain(slug);
+    },
+    [suggestions]
+  );
 
   const handleAutocompleteSelect = useCallback((match: StrainSearchMatch) => {
-    setSearchValue(match.slug);
+    setSearchValue(match.name || match.slug);
     setActiveStrain(match.slug);
   }, []);
 
+  const handleNavigateStrain = useCallback((slug: string, displayName?: string) => {
+    setSearchValue(displayName || slug);
+    setActiveStrain(slug);
+    setSelectedId(null);
+    setRailSheetOpen(false);
+  }, []);
+
   const checkHealth = useCallback(() => {
+    setHealthOpen((v) => !v);
     fetchHealth().then(setHealthStatus).catch(() => {
       setHealthStatus({
         status: "error",
@@ -400,6 +489,12 @@ function WorkspaceInner() {
         timestamp: new Date().toISOString(),
       });
     });
+    fetchGraphStats().then(setGraphStats).catch(() => {});
+  }, []);
+
+  const openPendingQueue = useCallback((childSlug?: string) => {
+    setPendingChildFilter(childSlug ?? null);
+    setPendingDrawerOpen(true);
   }, []);
 
   const handleRetry = useCallback(() => {
@@ -467,10 +562,18 @@ function WorkspaceInner() {
   const mountDesktopRail = narrow !== true;
   const mountMobileSheet = narrow === true && railSheetOpen && view === "graph";
 
+  const pendingForActiveStrain =
+    pendingData && neighborhood
+      ? pendingData.parents.filter((p) =>
+          p.children.some((c) => c.childSlug === neighborhood.slug)
+        )
+      : [];
+
   const railBody = showResearchPanel ? (
     <ResearchingPanel
       strain={activeStrain}
       claims={researchClaims ?? []}
+      sourcesVisited={researchSources}
       loading={researching}
       error={researchError}
       provider={researchProvider ?? undefined}
@@ -490,6 +593,14 @@ function WorkspaceInner() {
       }
       onClose={() => setSelectedId(null)}
       onOpenReport={openReport}
+      onExplore={(slug) => {
+        const targetNode = neighborhood.nodes.find((n) => n.id === slug);
+        handleNavigateStrain(
+          slug,
+          String(targetNode?.data.name ?? targetNode?.label ?? slug)
+        );
+      }}
+      onDataChanged={refreshKb}
     />
   ) : neighborhood ? (
     <SubjectRail
@@ -498,10 +609,12 @@ function WorkspaceInner() {
       researching={researching}
       claimCount={claimCount}
       claimSource={claimSource}
+      pendingForStrain={pendingForActiveStrain}
       onOpenReport={openReport}
       onReview={() => setPanelOpen(true)}
       onDeepen={handleResearchClick}
       onSelect={handleSelectNode}
+      onOpenPending={openPendingQueue}
       onDataChanged={refreshKb}
     />
   ) : null;
@@ -549,13 +662,88 @@ function WorkspaceInner() {
             v{healthStatus.version}
           </div>
         )}
-        <button
-          onClick={checkHealth}
-          title="Check system health"
-          className="flex shrink-0 cursor-pointer items-center rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
-        >
-          ⚙
-        </button>
+        <div className="relative shrink-0">
+          <button
+            type="button"
+            onClick={checkHealth}
+            title="System status & KB overview"
+            aria-expanded={healthOpen}
+            className="flex cursor-pointer items-center rounded-lg border border-[var(--border)] bg-transparent px-3 py-2 text-xs text-[var(--text-muted)] hover:border-[var(--accent)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+          >
+            ⚙
+          </button>
+          {healthOpen && (
+            <div
+              role="dialog"
+              aria-label="System health and knowledge base status"
+              className="absolute right-0 top-full z-50 mt-2 w-[260px] rounded-xl border border-[var(--border)] bg-[#0F2A1F] p-3.5 text-xs shadow-2xl"
+            >
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[9.5px] uppercase tracking-[0.16em] text-[var(--accent)]">
+                  System status
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setHealthOpen(false)}
+                  className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="mb-2.5 flex items-center gap-2 text-[11.5px] text-[var(--text-primary)]">
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{
+                    background:
+                      healthStatus?.status === "error"
+                        ? "var(--trust-contradicted)"
+                        : "var(--trust-community)",
+                  }}
+                />
+                {healthStatus?.status === "error" ? "Backend unreachable" : "KB online"}
+                {healthStatus?.version ? ` · v${healthStatus.version}` : ""}
+              </div>
+              {graphStats && (
+                <div className="mb-3 grid grid-cols-2 gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {graphStats.nodeTypes?.Strain ?? 0}
+                    </span>{" "}
+                    strains
+                  </div>
+                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {graphStats.totalEdges}
+                    </span>{" "}
+                    edges
+                  </div>
+                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {graphStats.totalSources}
+                    </span>{" "}
+                    sources
+                  </div>
+                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {graphStats.pendingParentObservations}
+                    </span>{" "}
+                    pending obs
+                  </div>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  fetchHealth().then(setHealthStatus).catch(() => {});
+                  fetchGraphStats().then(setGraphStats).catch(() => {});
+                }}
+                className="w-full cursor-pointer rounded-md border border-[var(--border)] py-1.5 text-[10px] uppercase tracking-[0.12em] text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+              >
+                Refresh status
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
 
@@ -576,6 +764,20 @@ function WorkspaceInner() {
         >
           ?
         </button>
+        <button
+          type="button"
+          onClick={() => openPendingQueue()}
+          title="Review candidate parents held by the unresolved-parent gate"
+          className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border)] bg-transparent px-3 text-[10px] uppercase tracking-[0.1em] text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+        >
+          {(pendingData?.totalParents ?? 0) > 0 && (
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden />
+          )}
+          <span>Pending</span>
+          <span className="font-mono tabular-nums text-[var(--text-primary)]">
+            {pendingData?.totalParents ?? 0}
+          </span>
+        </button>
       </div>
       <div className="flex items-center gap-4">
         {researching && (
@@ -589,7 +791,7 @@ function WorkspaceInner() {
             <SuggestionChips
               suggestions={suggestions}
               onSelect={handleSuggestion}
-              activeSlug={activeStrain}
+              activeSlug={neighborhood?.slug ?? activeStrain}
             />
           </div>
         )}
@@ -685,7 +887,9 @@ function WorkspaceInner() {
         (neighborhood ? (
           <ReportView
             response={neighborhood}
+            pendingForStrain={pendingForActiveStrain}
             onBack={() => setView("graph")}
+            onOpenPending={openPendingQueue}
             onDataChanged={refreshKb}
           />
         ) : neighborhoodOutage ? (
@@ -711,6 +915,16 @@ function WorkspaceInner() {
     <MethodologyDrawer
       open={methodologyOpen}
       onClose={() => setMethodologyOpen(false)}
+    />
+    <PendingParentsDrawer
+      open={pendingDrawerOpen}
+      initialChildFilter={pendingChildFilter}
+      onClose={() => setPendingDrawerOpen(false)}
+      onResolved={refreshKb}
+      onNavigateStrain={(slug) => {
+        setPendingDrawerOpen(false);
+        handleNavigateStrain(slug);
+      }}
     />
     </div>
   );

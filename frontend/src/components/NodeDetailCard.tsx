@@ -2,10 +2,11 @@
 
 import { useState } from "react";
 
-import { fetchEdgeEvidence } from "@/lib/api-client";
+import { fetchEdgeEvidence, quarantineObservation } from "@/lib/api-client";
 import { relativeTime } from "@/lib/time";
 import {
   TRUST_TIER_META,
+  cleanSummaryText,
   getSourceKindLabel,
   getTrustTierColor,
   getTrustTierLabel,
@@ -54,17 +55,21 @@ export default function NodeDetailCard({
   edgeCount,
   onClose,
   onOpenReport,
+  onExplore,
+  onDataChanged,
 }: {
   node: NeighborhoodNode;
   response: NeighborhoodResponse;
   edgeCount: number;
   onClose: () => void;
   onOpenReport?: () => void;
+  onExplore?: (slug: string) => void;
+  onDataChanged?: () => void;
 }) {
   const tier: TrustTier | undefined = node.data.trust_tier;
   const color = getTrustTierColor(tier);
   const name = String(node.data.name ?? node.data.handle ?? node.label ?? node.id);
-  const conf = Math.round((node.data.confidence ?? 0.5) * 100);
+  const conf = Math.round((node.data.confidence ?? 0) * 100);
   const kind = nodeKindLabel(node);
   const rel = (node.data.relation as string) || "related";
   // Evidence drill-down is offered for strain satellites with a real lineage
@@ -72,8 +77,9 @@ export default function NodeDetailCard({
   // have no single edge to drill into).
   const isLineageSatellite =
     node.type === "Strain" && rel !== "subject" && LINEAGE_RELATIONS.has(rel);
+  const canExplore = node.type === "Strain" && rel !== "subject" && Boolean(onExplore);
   const origin = (node.data.origin as string) || "";
-  const summary = (node.data.summary as string) || "";
+  const summary = cleanSummaryText((node.data.summary as string) || "");
   const excerpt = (node.data.excerpt as string) || "";
   const sourceUrl = (node.data.source_url as string) || "";
   const props = (node.data.props as Record<string, unknown>) || {};
@@ -278,7 +284,28 @@ export default function NodeDetailCard({
         {/* Evidence drill-down — for strain satellites with a lineage
             relation to the subject: the raw observations behind THIS edge. */}
         {isLineageSatellite && (
-          <EvidenceExpander node={node} response={response} />
+          <EvidenceExpander
+            node={node}
+            response={response}
+            onDataChanged={onDataChanged}
+          />
+        )}
+
+        {/* Pivot CTA: walk the pedigree directly to this cultivar */}
+        {canExplore && (
+          <button
+            type="button"
+            onClick={() => onExplore?.(String(node.data.slug ?? node.id))}
+            className="mb-2 w-full cursor-pointer rounded-lg border px-3 py-2.5 text-[10px] font-semibold uppercase tracking-[0.12em] transition-colors hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+            style={{
+              borderColor: BORDER,
+              color: TEXT_PRIMARY,
+              background: "rgba(31,58,47,0.7)",
+              fontFamily: "Inter, sans-serif",
+            }}
+          >
+            Explore {name} →
+          </button>
         )}
 
         {/* CTA */}
@@ -407,9 +434,11 @@ type EvidenceEntry =
 function EvidenceExpander({
   node,
   response,
+  onDataChanged,
 }: {
   node: NeighborhoodNode;
   response: NeighborhoodResponse;
+  onDataChanged?: () => void;
 }) {
   const rel = (node.data.relation as string) || "related";
   const selectedSlug = String(node.data.slug ?? node.id);
@@ -419,8 +448,30 @@ function EvidenceExpander({
   // node reuses what already came over the wire.
   const [cache, setCache] = useState<Record<string, EvidenceEntry>>({});
   const [openFor, setOpenFor] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const open = openFor === selectedSlug && target !== null;
   const entry = target ? cache[target.childSlug] : undefined;
+
+  const loadEvidence = (childSlug: string) => {
+    setCache((prev) => ({ ...prev, [childSlug]: { status: "loading" } }));
+    fetchEdgeEvidence(childSlug, { includeQuarantined: true })
+      .then((data) =>
+        setCache((prev) => ({
+          ...prev,
+          [childSlug]: { status: "done", data },
+        }))
+      )
+      .catch((e: unknown) =>
+        setCache((prev) => ({
+          ...prev,
+          [childSlug]: {
+            status: "error",
+            error: e instanceof Error ? e.message : "Could not load evidence",
+          },
+        }))
+      );
+  };
 
   const handleToggle = () => {
     if (open || !target) {
@@ -429,23 +480,37 @@ function EvidenceExpander({
     }
     setOpenFor(selectedSlug);
     if (!cache[target.childSlug]) {
-      setCache((prev) => ({ ...prev, [target.childSlug]: { status: "loading" } }));
-      fetchEdgeEvidence(target.childSlug)
-        .then((data) =>
-          setCache((prev) => ({
-            ...prev,
-            [target.childSlug]: { status: "done", data },
-          }))
-        )
-        .catch((e: unknown) =>
-          setCache((prev) => ({
-            ...prev,
-            [target.childSlug]: {
-              status: "error",
-              error: e instanceof Error ? e.message : "Could not load evidence",
-            },
-          }))
-        );
+      loadEvidence(target.childSlug);
+    }
+  };
+
+  const handleQuarantineFlip = async (
+    childSlug: string,
+    parentSlug: string,
+    sourceUrl: string,
+    quarantined: boolean
+  ) => {
+    if (
+      quarantined &&
+      !window.confirm(
+        "Quarantine this observation? It stays on file but is excluded from all consensus math, and tiers re-derive without it."
+      )
+    ) {
+      return;
+    }
+    const key = `${childSlug}|${parentSlug}|${sourceUrl}`;
+    setBusyKey(key);
+    setActionError(null);
+    try {
+      await quarantineObservation(childSlug, parentSlug, sourceUrl, quarantined);
+      loadEvidence(childSlug);
+      onDataChanged?.();
+    } catch (e: unknown) {
+      setActionError(
+        e instanceof Error ? e.message : "Could not update observation"
+      );
+    } finally {
+      setBusyKey(null);
     }
   };
 
@@ -454,6 +519,12 @@ function EvidenceExpander({
       ? entry.data.edges.find((e) => e.parent === target.parentSlug) ?? null
       : null;
   const observations = edge?.observations ?? [];
+  const quarantinedForEdge =
+    entry?.status === "done" && entry.data && target
+      ? (entry.data.quarantinedObservations ?? []).filter(
+          (q) => q.parent === target.parentSlug || q.rawParentSlug === target.parentSlug
+        )
+      : [];
   const domains = new Set(observations.map((o) => sourceDomain(o.sourceUrl)));
 
   return (
@@ -562,40 +633,125 @@ function EvidenceExpander({
                         )}
                       </div>
                       {o.sourceUrl && (
-                        <div className="mt-1 flex flex-wrap items-center gap-x-3">
-                          {isSafeHttpUrl(o.sourceUrl) ? (
-                            <a
-                              href={o.sourceUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="break-all underline underline-offset-2"
-                              style={{ color: ACCENT, fontSize: 9.5 }}
-                            >
-                              {o.sourceUrl}
-                            </a>
-                          ) : (
-                            <span className="break-all" style={{ color: TEXT_MUTED, fontSize: 9.5 }}>
-                              {o.sourceUrl}
-                            </span>
-                          )}
-                          {isSafeHttpUrl(o.waybackUrl) && o.waybackUrl !== o.sourceUrl && (
-                            <a
-                              href={o.waybackUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              title="Archived copy captured by the Wayback Machine"
-                              className="underline underline-offset-2"
-                              style={{ color: TEXT_MUTED, fontSize: 9.5 }}
-                            >
-                              archived copy ↗
-                            </a>
-                          )}
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-3">
+                            {isSafeHttpUrl(o.sourceUrl) ? (
+                              <a
+                                href={o.sourceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="break-all underline underline-offset-2"
+                                style={{ color: ACCENT, fontSize: 9.5 }}
+                              >
+                                {o.sourceUrl}
+                              </a>
+                            ) : (
+                              <span className="break-all" style={{ color: TEXT_MUTED, fontSize: 9.5 }}>
+                                {o.sourceUrl}
+                              </span>
+                            )}
+                            {isSafeHttpUrl(o.waybackUrl) && o.waybackUrl !== o.sourceUrl && (
+                              <a
+                                href={o.waybackUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Archived copy captured by the Wayback Machine"
+                                className="underline underline-offset-2"
+                                style={{ color: TEXT_MUTED, fontSize: 9.5 }}
+                              >
+                                archived copy ↗
+                              </a>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={
+                              busyKey ===
+                              `${target.childSlug}|${target.parentSlug}|${o.sourceUrl}`
+                            }
+                            onClick={() =>
+                              handleQuarantineFlip(
+                                target.childSlug,
+                                target.parentSlug,
+                                o.sourceUrl,
+                                true
+                              )
+                            }
+                            className="shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.08em] disabled:opacity-50"
+                            style={{
+                              borderColor: `${getTrustTierColor("CONTRADICTED")}55`,
+                              color: getTrustTierColor("CONTRADICTED"),
+                              background: "transparent",
+                            }}
+                          >
+                            {busyKey ===
+                            `${target.childSlug}|${target.parentSlug}|${o.sourceUrl}`
+                              ? "…"
+                              : "Quarantine"}
+                          </button>
                         </div>
                       )}
                     </div>
                     );
                   })}
                 </div>
+              )}
+              {actionError && (
+                <div className="mt-2 text-[10.5px]" style={{ color: getTrustTierColor("CONTRADICTED") }}>
+                  {actionError}
+                </div>
+              )}
+              {quarantinedForEdge.length > 0 && (
+                <details className="mt-3 border-t pt-2" style={{ borderColor: BORDER }}>
+                  <summary
+                    className="cursor-pointer text-[9.5px] uppercase tracking-[0.12em]"
+                    style={{ color: TEXT_FAINT }}
+                  >
+                    Quarantined on this edge ({quarantinedForEdge.length})
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-2">
+                    {quarantinedForEdge.map((q, qi) => (
+                      <div
+                        key={`${q.sourceUrl}-${qi}`}
+                        className="rounded-lg border p-2 text-[10px]"
+                        style={{ borderColor: BORDER, background: BG_DEEP }}
+                      >
+                        <div className="italic" style={{ color: TEXT_MUTED }}>
+                          {q.excerpt ? `“${q.excerpt}”` : "No excerpt"}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2">
+                          <span className="truncate" style={{ color: TEXT_FAINT }}>
+                            {sourceDomain(q.sourceUrl)}
+                            {q.quarantineReason ? ` · ${q.quarantineReason}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={
+                              busyKey ===
+                              `${q.childSlug}|${q.rawParentSlug}|${q.sourceUrl}`
+                            }
+                            onClick={() =>
+                              handleQuarantineFlip(
+                                q.childSlug,
+                                q.rawParentSlug,
+                                q.sourceUrl,
+                                false
+                              )
+                            }
+                            className="shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[8.5px] uppercase tracking-[0.08em]"
+                            style={{
+                              borderColor: `${getTrustTierColor("COMMUNITY_CONSENSUS")}66`,
+                              color: getTrustTierColor("COMMUNITY_CONSENSUS"),
+                              background: "transparent",
+                            }}
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
               )}
             </>
           )}

@@ -123,8 +123,25 @@ export default function SearchAutocomplete({
         aria-activedescendant={
           activeIndex >= 0 ? `ac-item-${activeIndex}` : undefined
         }
-        className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none transition-[border-color] duration-200 placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] sm:px-3.5"
+        className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] py-2 pl-3 pr-8 text-sm text-[var(--text-primary)] outline-none transition-[border-color] duration-200 placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] sm:pl-3.5"
       />
+      {value.length > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            onChange("");
+            setMatches([]);
+            setActiveIndex(-1);
+            lastQueryRef.current = "";
+            setOpen(false);
+          }}
+          aria-label="Clear search"
+          title="Clear search"
+          className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded px-1 py-0.5 text-sm leading-none text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        >
+          ×
+        </button>
+      )}
 
       {open && value.trim().length > 0 && (
         <div

@@ -75,6 +75,7 @@ export interface NeighborhoodNode {
     display_name?: string;
     type?: "LINEAGE" | "TERPENE" | "EFFECT" | "YIELD" | "METRIC";
     value?: string;
+    child_slug?: string;
     claimType?: string;
     trust_tier: TrustTier;
     confidence: number;
@@ -142,9 +143,12 @@ export interface NeighborhoodResponse {
     node_count: number;
     edge_count: number;
     trust_distribution: Record<string, number>;
-    // DISTINCT non-empty claim source URLs across the claims in this
-    // payload — how many places the dossier drew on.
+    // DISTINCT non-empty source URLs across every edge + claim in this
+    // payload, and their independent registrable domains.
     sources_consulted?: number;
+    independent_domains?: number;
+    subject_sources_count?: number;
+    subject_independent_domains?: number;
     node_types: Record<string, number>;
   };
   cached_at: number;
@@ -185,10 +189,76 @@ export interface EvidenceEdge {
   observations: EvidenceObservation[];
 }
 
+export interface QuarantinedObservation {
+  childSlug: string;
+  parent: string;
+  rawParentSlug: string;
+  parentName: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  engine: string;
+  confidence: number;
+  excerpt: string;
+  observedAt: number;
+  role?: "female" | "male" | "parent" | null;
+  quarantineReason?: string | null;
+  waybackUrl?: string | null;
+  sourceKind?: SourceKind | string | null;
+}
+
 export interface EvidenceResponse {
   slug: string;
   childName: string;
   edges: EvidenceEdge[];
+  quarantinedObservations?: QuarantinedObservation[];
+}
+
+// ---------------------------------------------------------------------------
+// Pending-parent gate queue (GET /graph/parents/pending,
+// POST /graph/parents/{slug}/resolve)
+// ---------------------------------------------------------------------------
+
+export interface PendingParentObservation {
+  childSlug: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  engine: string;
+  excerpt: string;
+  confidence: number;
+  observedAt: number;
+}
+
+export interface PendingParentEntry {
+  parentSlug: string;
+  parentName: string;
+  observationCount: number;
+  children: PendingParentObservation[];
+}
+
+export interface PendingParentsResponse {
+  totalObservations: number;
+  totalParents: number;
+  limit: number;
+  parents: PendingParentEntry[];
+}
+
+export interface ResolveParentResponse {
+  displayName: string;
+  resolvedObservations: number;
+  children: string[];
+  aliasOf: string | null;
+  aliases: string[];
+}
+
+export interface GraphStatsResponse {
+  totalNodes: number;
+  totalEdges: number;
+  totalSources: number;
+  totalClaims: number;
+  researchRuns: number;
+  pendingParentObservations: number;
+  nodeTypes: Record<string, number>;
+  trustDistribution: Record<string, number>;
 }
 
 /** One source backing one asserted parent-set. */
@@ -329,25 +399,25 @@ export const TRUST_TIER_META: Record<
     label: "Verified",
     color: "#D4A017",
     badge: "VERIFIED",
-    description: "Lab data or verified documentation",
+    description: "Assigned by human curators only — never automatically",
   },
   COMMUNITY_CONSENSUS: {
     label: "Community Consensus",
     color: "#2DD4BF",
     badge: "COMMUNITY",
-    description: "3+ independent sources, temporally consistent",
+    description: "2+ independent domains agree on the lineage",
   },
   ANECDOTAL: {
     label: "Anecdotal",
     color: "#94A3B8",
     badge: "ANECDOTAL",
-    description: "1-2 sources, plausible but unverifiable",
+    description: "Single source on file; treat with caution",
   },
   CONTRADICTED: {
     label: "Contradicted",
     color: "#EF4444",
     badge: "CONTRADICTED",
-    description: "Direct contradictions with no resolution",
+    description: "Sources assert conflicting parent sets",
   },
 };
 
@@ -460,4 +530,45 @@ export function sourceDomain(url: string): string {
   // web.archive.org / archive.org.
   if (unwrapArchiveOnce(unwrapped) !== unwrapped) return "";
   return hostnameOf(unwrapped) ?? hostnameOf(raw) ?? raw;
+}
+
+/** Strip raw scraped Markdown heading prefixes ("## Key Takeaways ") and
+ * redundant leading "Summary:" labels from stored strain summaries. */
+export function cleanSummaryText(summary?: string | null): string {
+  if (!summary) return "";
+  let s = summary.replace(/\r?\n+/g, " ").trim();
+  s = s.replace(/^#{1,6}\s+(?:Key Takeaways|Overview|Summary|Description|Introduction|About)\b[:\s-]*/i, "");
+  s = s.replace(/^#{1,6}\s+/g, "");
+  s = s.replace(/^Summary:\s*/i, "");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+/** True when a Claim node in a neighborhood belongs directly to the subject strain
+ * (never a depth-2 neighbor strain). */
+export function isSubjectClaimNode(
+  node: NeighborhoodNode,
+  response: NeighborhoodResponse
+): boolean {
+  if (node.type !== "Claim") return false;
+  if (node.data.child_slug) {
+    return node.data.child_slug === response.center_node_id;
+  }
+  return response.edges.some(
+    (e) =>
+      e.type === "ABOUT_STRAIN" &&
+      e.source === node.id &&
+      e.target === response.center_node_id
+  );
+}
+
+/** True when the subject strain has at least one recorded lineage edge
+ * (or a human-curated verdict). Strains with 0 parent edges and no curation
+ * have no lineage verdict yet. */
+export function subjectHasLineage(response: NeighborhoodResponse): boolean {
+  const center = response.nodes.find((n) => n.id === response.center_node_id);
+  if (center?.data.origin === "curated") return true;
+  return response.edges.some(
+    (e) => e.type === "CHILD_OF" && e.source === response.center_node_id
+  );
 }

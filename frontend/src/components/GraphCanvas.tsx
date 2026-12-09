@@ -6,7 +6,9 @@ import {
   TRUST_TIER_META,
   getTrustTierColor,
   getTrustTierLabel,
+  isSubjectClaimNode,
   nodeKindLabel,
+  subjectHasLineage,
   type TrustTier,
   type NeighborhoodResponse,
   type NeighborhoodNode,
@@ -46,6 +48,15 @@ export const WHEEL_CY = WHEEL_H / 2;
 export const WHEEL_R_MIN = 104;
 export const WHEEL_R_MAX = 236;
 const CENTER_R = 46;
+
+/** Radial confidence scale matching MethodologyDrawer: 40% baseline sits on
+ * the outer ring (WHEEL_R_MAX) and higher confidence pulls closer to center
+ * (100% at WHEEL_R_MIN). */
+export function confidenceToRadius(conf: number): number {
+  const clamped = Math.max(0.4, Math.min(1, Number.isFinite(conf) ? conf : 0.4));
+  const t = (clamped - 0.4) / 0.6;
+  return WHEEL_R_MAX - t * (WHEEL_R_MAX - WHEEL_R_MIN);
+}
 const SECTOR_ARC_OUTER = WHEEL_R_MAX + 14;
 const SECTOR_LABEL_R = WHEEL_R_MAX + 32;
 
@@ -333,13 +344,18 @@ export function computeWheelData(
   const placements = new Map<string, PolarPlacement>();
   const buckets = bucketNodes(response.nodes, response, showDisagreements);
 
-  // Cap the claims bucket: top confidence first, id as a deterministic
-  // tiebreaker.
-  const ranked = [...buckets.claim].sort(
-    (a, b) =>
+  // Cap the claims bucket: subject's own claims FIRST, then highest
+  // confidence, id as deterministic tiebreaker — so depth-2 neighbors
+  // never crowd the subject's own lineage claims off the wheel.
+  const ranked = [...buckets.claim].sort((a, b) => {
+    const sa = isSubjectClaimNode(a, response) ? 0 : 1;
+    const sb = isSubjectClaimNode(b, response) ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    return (
       (b.data.confidence ?? 0.5) - (a.data.confidence ?? 0.5) ||
       a.id.localeCompare(b.id)
-  );
+    );
+  });
   const hiddenClaims = Math.max(0, ranked.length - WHEEL_CLAIM_LIMIT);
   buckets.claim = ranked.slice(0, WHEEL_CLAIM_LIMIT);
 
@@ -348,11 +364,14 @@ export function computeWheelData(
     const [a0, a1] = SECTOR_SPANS[sid];
     items.forEach((n, i) => {
       const angle = a0 + (a1 - a0) * (items.length <= 1 ? 0.5 : (i + 0.5) / items.length);
-      const conf = (n.data.confidence ?? 0.5);
+      const conf = n.data.confidence ?? 0.5;
       // Three staggered radius lanes break the "same ring" pile-up before
-      // relaxation runs; ±18 keeps radial ≈ confidence legible.
-      const lane = ((i % 3) - 1) * 18;
-      const dist = WHEEL_R_MIN + conf * (WHEEL_R_MAX - WHEEL_R_MIN) + lane;
+      // relaxation runs; ±16 keeps radial ≈ confidence legible.
+      const lane = ((i % 3) - 1) * 16;
+      const dist = Math.max(
+        WHEEL_R_MIN - 8,
+        Math.min(WHEEL_R_MAX + 12, confidenceToRadius(conf) + lane)
+      );
       placements.set(n.id, {
         x: WHEEL_CX + Math.cos(angle) * dist,
         y: WHEEL_CY + Math.sin(angle) * dist,
@@ -427,7 +446,8 @@ function PolarWheel({
   const centerLabel = centerNode?.data.name ?? centerNode?.label ?? response.slug;
   // Missing tier falls back to ANECDOTAL — never assert an unearned tier.
   const centerTier: TrustTier = (centerNode?.data.trust_tier as TrustTier) ?? "ANECDOTAL";
-  const centerConf = centerNode?.data.confidence ?? 0.5;
+  const hasLineage = subjectHasLineage(response);
+  const centerConf = centerNode?.data.confidence ?? 0;
   const centerColor = getTrustTierColor(centerTier);
   const centerOrigin = (centerNode?.data.origin as string) || "";
 
@@ -478,13 +498,26 @@ function PolarWheel({
         onClick={() => onSelect(null)}
       />
 
-      {/* ── Layer 1: confidence rings ─────────────────────────── */}
+      {/* ── Layer 1: confidence rings (40% outer → 100% inner) ── */}
       {[0.4, 0.6, 0.8, 1.0].map((v) => {
-        const r = WHEEL_R_MIN + v * (WHEEL_R_MAX - WHEEL_R_MIN);
+        const r = confidenceToRadius(v);
+        // Place percentage ticks inside the open moat between PARENTS and RELATED
+        // so claim cards never occlude the 100% label.
+        const tickAngle = Math.PI * 0.105;
+        const tx = WHEEL_CX + Math.cos(tickAngle) * r;
+        const ty = WHEEL_CY + Math.sin(tickAngle) * r;
         return (
           <g key={v}>
             <circle cx={WHEEL_CX} cy={WHEEL_CY} r={r} fill="none" stroke={BORDER} strokeOpacity={0.45} strokeDasharray="1 4" />
-            <text x={WHEEL_CX + 4} y={WHEEL_CY - r + 4} fill={TEXT_FAINT} fontFamily="Inter, sans-serif" fontSize={8.5} letterSpacing="0.08em">
+            <text
+              x={tx}
+              y={ty - 3}
+              textAnchor="middle"
+              fill={TEXT_FAINT}
+              fontFamily="Inter, sans-serif"
+              fontSize={8.5}
+              letterSpacing="0.06em"
+            >
               {Math.round(v * 100)}%
             </text>
           </g>
@@ -610,7 +643,9 @@ function PolarWheel({
           {centerLabel}
         </text>
         <text x={64} y={58} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.04em" fill={TEXT_MUTED}>
-          {TRUST_TIER_META[centerTier]?.badge ?? getTrustTierLabel(centerTier)} · {Math.round(centerConf * 100)}%
+          {hasLineage
+            ? `${TRUST_TIER_META[centerTier]?.badge ?? getTrustTierLabel(centerTier)} · ${Math.round(centerConf * 100)}%`
+            : "NO LINEAGE YET"}
         </text>
         {centerOrigin && (
           <text x={64} y={69} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={6.5} letterSpacing="0.1em" fill={ACCENT}>
@@ -970,12 +1005,16 @@ export default function GraphCanvas({
       >
         <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full" style={{ background: TIER_VERIFIED }} />
+            Verified (curated)
+          </span>
+          <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full" style={{ background: TIER_COMMUNITY }} />
-            Multi-source
+            Consensus (2+ domains)
           </span>
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full" style={{ background: TIER_ANECDOTAL }} />
-            Single source
+            Anecdotal (1 source)
           </span>
           {disagreementCount > 0 && (
             <span className="flex items-center gap-1.5">

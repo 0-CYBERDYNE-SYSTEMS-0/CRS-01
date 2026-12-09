@@ -12,6 +12,9 @@ import type {
   StageInfo,
   StrainNodeResponse,
   QuarantineResponse,
+  PendingParentsResponse,
+  ResolveParentResponse,
+  GraphStatsResponse,
 } from "./types";
 
 // Same-origin by default: next.config.ts rewrites /api/v1/* and /health to
@@ -104,10 +107,12 @@ export async function fetchNeighborhood(
 // ---------------------------------------------------------------------------
 
 export async function fetchEdgeEvidence(
-  slug: string
+  slug: string,
+  options?: { includeQuarantined?: boolean }
 ): Promise<EvidenceResponse | null> {
+  const qs = options?.includeQuarantined ? "?include_quarantined=true" : "";
   const res = await fetch(
-    `${API_BASE}/graph/strains/${encodeURIComponent(slug)}/evidence`,
+    `${API_BASE}/graph/strains/${encodeURIComponent(slug)}/evidence${qs}`,
     { cache: "no-store" }
   );
   if (!res.ok) {
@@ -150,6 +155,27 @@ export async function fetchEdgeEvidence(
         ),
       })
     ),
+    quarantinedObservations: Array.isArray(d.quarantined_observations)
+      ? d.quarantined_observations.map(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (q: any) => ({
+            childSlug: q.child_slug ?? slug,
+            parent: q.parent ?? q.raw_parent_slug ?? "",
+            rawParentSlug: q.raw_parent_slug ?? q.parent ?? "",
+            parentName: q.parent_name ?? q.parent ?? "",
+            sourceUrl: q.source_url ?? "",
+            sourceTitle: q.source_title ?? "",
+            engine: q.engine ?? "",
+            confidence: q.confidence ?? 0,
+            excerpt: q.excerpt ?? "",
+            observedAt: q.observed_at ?? 0,
+            role: q.role ?? null,
+            quarantineReason: q.quarantine_reason ?? null,
+            waybackUrl: q.wayback_url ?? null,
+            sourceKind: q.source_kind ?? null,
+          })
+        )
+      : undefined,
   };
 }
 
@@ -271,6 +297,106 @@ export async function quarantineObservation(
       sourceCount: d.edge?.source_count ?? 0,
       domainCount: d.edge?.domain_count ?? 0,
     },
+  };
+}
+
+export async function fetchPendingParents(
+  limit: number = 200
+): Promise<PendingParentsResponse> {
+  const res = await fetch(`${API_BASE}/graph/parents/pending?limit=${limit}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Pending parents fetch failed: ${res.status}`);
+  const d = await res.json();
+  return {
+    totalObservations: d.total_observations ?? 0,
+    totalParents: d.total_parents ?? 0,
+    limit: d.limit ?? limit,
+    parents: (Array.isArray(d.parents) ? d.parents : []).map(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (p: any) => ({
+        parentSlug: p.parent_slug ?? "",
+        parentName: p.parent_name ?? p.parent_slug ?? "",
+        observationCount: p.observation_count ?? 0,
+        children: (Array.isArray(p.children) ? p.children : []).map(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (c: any) => ({
+            childSlug: c.child_slug ?? "",
+            sourceUrl: c.source_url ?? "",
+            sourceTitle: c.source_title ?? "",
+            engine: c.engine ?? "",
+            excerpt: c.excerpt ?? "",
+            confidence: c.confidence ?? 0,
+            observedAt: c.observed_at ?? 0,
+          })
+        ),
+      })
+    ),
+  };
+}
+
+export async function resolvePendingParent(
+  parentSlug: string,
+  payload: { name?: string; aliasOf?: string }
+): Promise<ResolveParentResponse> {
+  const res = await fetch(
+    `${API_BASE}/graph/parents/${encodeURIComponent(parentSlug)}/resolve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: payload.name ?? "",
+        alias_of: payload.aliasOf ?? "",
+      }),
+    }
+  );
+  if (!res.ok) {
+    throw await curationError(res, "Resolve parent failed");
+  }
+  const d = await res.json();
+  return {
+    displayName: d.display_name ?? parentSlug,
+    resolvedObservations: d.resolved_observations ?? 0,
+    children: Array.isArray(d.children) ? d.children : [],
+    aliasOf: d.alias_of ?? null,
+    aliases: Array.isArray(d.aliases) ? d.aliases : [],
+  };
+}
+
+export async function updateStrainAliases(
+  slug: string,
+  payload: { add?: string[]; remove?: string[] }
+): Promise<StrainNodeResponse> {
+  const res = await fetch(
+    `${API_BASE}/graph/strains/${encodeURIComponent(slug)}/aliases`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        add: payload.add ?? [],
+        remove: payload.remove ?? [],
+      }),
+    }
+  );
+  if (!res.ok) {
+    throw await curationError(res, "Update aliases failed");
+  }
+  return res.json();
+}
+
+export async function fetchGraphStats(): Promise<GraphStatsResponse> {
+  const res = await fetch(`${API_BASE}/graph/stats`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Graph stats failed: ${res.status}`);
+  const d = await res.json();
+  return {
+    totalNodes: d.total_nodes ?? 0,
+    totalEdges: d.total_edges ?? 0,
+    totalSources: d.total_sources ?? 0,
+    totalClaims: d.total_claims ?? 0,
+    researchRuns: d.research_runs ?? 0,
+    pendingParentObservations: d.pending_parent_observations ?? 0,
+    nodeTypes: d.node_types ?? {},
+    trustDistribution: d.trust_distribution ?? {},
   };
 }
 

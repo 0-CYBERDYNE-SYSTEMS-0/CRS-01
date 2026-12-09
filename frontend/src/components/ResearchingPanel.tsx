@@ -1,12 +1,18 @@
 "use client";
 
-import type { LineageClaim } from "@/lib/types";
-import { getTrustTierLabel, getTrustTierColor, isSafeHttpUrl } from "@/lib/types";
-import type { StageInfo } from "@/lib/types";
+import type { LineageClaim, StageInfo } from "@/lib/types";
+import {
+  getTrustTierLabel,
+  getTrustTierColor,
+  isSafeHttpUrl,
+  sourceDomain,
+} from "@/lib/types";
+import type { ResearchSource } from "@/lib/api-client";
 
 interface ResearchingPanelProps {
   strain: string;
   claims: LineageClaim[];
+  sourcesVisited?: ResearchSource[];
   loading: boolean;
   error: string | null;
   provider?: string;
@@ -14,6 +20,17 @@ interface ResearchingPanelProps {
   stages?: StageInfo[];
   onDismiss: () => void;
   onRetry: () => void;
+}
+
+const STAGE_LABELS: Record<string, string> = {
+  hunter: "Search",
+  connector: "Lineage",
+  verifier: "Consensus",
+};
+
+function friendlyStageLabel(s: StageInfo): string {
+  const key = (s.agent || s.label || "").trim().toLowerCase();
+  return STAGE_LABELS[key] ?? s.label ?? s.agent;
 }
 
 /** The assertion a lineage claim makes, in the dossier's display form. */
@@ -27,6 +44,7 @@ function claimValue(claim: LineageClaim, strain: string): string {
 export default function ResearchingPanel({
   strain,
   claims,
+  sourcesVisited = [],
   loading,
   error,
   provider,
@@ -61,12 +79,12 @@ export default function ResearchingPanel({
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {fromLedger && !loading && (
+          {!loading && (
             <button
               type="button"
               onClick={onRetry}
-              className="rounded-md border border-[var(--border)] bg-transparent px-2.5 py-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
-              title="Search again to refresh"
+              className="cursor-pointer rounded-md border border-[var(--border)] bg-transparent px-2.5 py-1 text-[10px] uppercase tracking-[0.08em] text-[var(--text-muted)] hover:border-[var(--accent)] hover:text-[var(--text-primary)]"
+              title="Run a fresh web search"
             >
               Research again
             </button>
@@ -92,7 +110,7 @@ export default function ResearchingPanel({
                 className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)]/60 p-2.5 text-center"
               >
                 <div className="mb-1 text-[10px] uppercase tracking-[0.1em] text-[var(--accent)]">
-                  {s.label}
+                  {friendlyStageLabel(s)}
                 </div>
                 <div className="text-[12px] font-medium text-[var(--text-primary)]">
                   {s.summary}
@@ -135,8 +153,45 @@ export default function ResearchingPanel({
         )}
 
         {!loading && !error && claims.length === 0 && (
-          <div className="flex h-full items-center justify-center text-[12px] text-[var(--text-muted)]">
-            No claims returned for this query.
+          <div className="flex flex-col gap-3">
+            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)]/40 p-4 text-[12px] leading-relaxed text-[var(--text-muted)]">
+              No structured parent cross was extracted from the search snippets for{" "}
+              <span className="text-[var(--text-primary)]">{strain}</span>. A missing
+              connection is kept blank rather than invented.
+            </div>
+            {sourcesVisited.length > 0 && (
+              <div>
+                <div className="mb-2 text-[9.5px] uppercase tracking-[0.14em] text-[var(--text-faint)]">
+                  Sources consulted ({sourcesVisited.length})
+                </div>
+                <ul className="flex flex-col gap-2" role="list">
+                  {sourcesVisited.slice(0, 12).map((s, idx) => (
+                    <li
+                      key={`${s.url}-${idx}`}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)]/40 px-3 py-2 text-[11px]"
+                    >
+                      {isSafeHttpUrl(s.url) ? (
+                        <a
+                          href={s.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block font-medium text-[var(--accent)] underline underline-offset-2 hover:opacity-80"
+                        >
+                          {s.title || sourceDomain(s.url) || s.url}
+                        </a>
+                      ) : (
+                        <span className="block text-[var(--text-muted)]">
+                          {s.title || s.url}
+                        </span>
+                      )}
+                      <span className="text-[9.5px] text-[var(--text-faint)]">
+                        {sourceDomain(s.url)} · {s.engine}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         )}
 
