@@ -15,6 +15,7 @@ Returns a list of LineageClaim records, each anchored to a source URL.
 """
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,50 +25,84 @@ from .names import canonical_strain_name, is_junk_parent_name
 
 
 # Capitalized-word heuristic for strain names. First token MUST start with an
-# uppercase letter (never re.I!), while trailing tokens may also start with a
-# digit, '#', or apostrophe so real cut/pheno tags survive intact:
-# "Blue Dream", "OG Kush", "Northern Lights #5", "Gelato #33", "Chem '91",
-# "Cinderella 99", "South Indian Indica", "AK-47", "Mazar-I-Sharif".
-_STRAIN_NAME = r"[A-Z][A-Za-z0-9&'\-#]*(?:[ \t]+(?:[A-Z0-9#'][A-Za-z0-9&'\-#]*)){0,3}"
+# uppercase letter or leading cut prefix ('91, 707) — never global re.I!
+# Standalone uppercase 'X' is forbidden inside names so 3-way crosses like
+# "Skunk #1 X Northern Lights #5 X Haze" split cleanly instead of swallowing X.
+# Internal dots before digits ("P.94", "3.0") and tight slashes ("Face/Off")
+# are preserved while trailing sentence periods and spaced " / " still split.
+_WORD_TOK = r"(?!X\b)[A-Z](?:[A-Za-z0-9&'\-#]|(?:/|\.(?=[0-9]))[A-Za-z0-9])*"
+_CONT_TOK = r"(?!X\b)[A-Z0-9#'](?:[A-Za-z0-9&'\-#]|(?:/|\.(?=[0-9]))[A-Za-z0-9])*"
+_LEAD_NUM = r"(?:'\d{2}|\d{1,3}[A-Za-z]?)"
+_STRAIN_NAME = rf"(?:{_LEAD_NUM}[ \t]+{_WORD_TOK}|{_WORD_TOK})(?:[ \t]+{_CONT_TOK}){{0,3}}"
+_OPT_ART = r"(?:(?i:a|an|the)[ \t]+)?"
+_OPT_ROLE_PAREN = r"(?:[ \t]*\((?i:female|male|mother|father|dam|sire|seed[ \t]+parent|pollen[ \t]+(?:parent|donor))\))?"
 
 # Trigger verbs use inline (?i:...) ONLY — never global re.I — so _STRAIN_NAME
 # cannot greedily swallow lowercase English prose ("it is loved", "as OG Kush").
 _PATTERNS = [
     # Wikipedia infobox: "| hybrid = Brazilian Sativa ×\n\nSouth Indian Indica"
     re.compile(rf"(?i:hybrid)\s*=\s*({_STRAIN_NAME})[ \t\n]+[×xX][ \t\n]+({_STRAIN_NAME})"),
-    # "Blue Dream × Haze" / "Blue Dream x Haze" / "Blue Dream X Haze"
-    re.compile(rf"({_STRAIN_NAME})[ \t]+[×xX][ \t]+({_STRAIN_NAME})"),
-    # "cross of Blue Dream and Haze" / "cross between Blue Dream and Haze"
-    re.compile(rf"(?i:cross[ \t]+(?:of|between))[ \t]+({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
-    # "crossing Blue Dream with Haze" / "crossing Blue Dream and Haze"
-    re.compile(rf"(?i:crossing)[ \t]+({_STRAIN_NAME})[ \t]+(?i:with|and|x)[ \t]+({_STRAIN_NAME})"),
+    # 3-way explicit cross: "Skunk #1 × Northern Lights #5 × Haze"
+    re.compile(
+        rf"({_STRAIN_NAME}){_OPT_ROLE_PAREN}[ \t]+[×xX][ \t]+({_STRAIN_NAME}){_OPT_ROLE_PAREN}[ \t]+[×xX][ \t]+({_STRAIN_NAME})"
+    ),
+    # "Blue Dream × Haze" / "Princess (female) × P.94 (male)"
+    re.compile(rf"({_STRAIN_NAME}){_OPT_ROLE_PAREN}[ \t]+[×xX][ \t]+({_STRAIN_NAME})"),
+    # "cross of [the] Blue Dream and [the] Haze" / "cross between X and Y"
+    re.compile(
+        rf"(?i:cross[ \t]+(?:of|between))[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "crossing [the] Blue Dream with [an] Haze"
+    re.compile(
+        rf"(?i:crossing)[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:with|and|x)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
     # "combining [genetics from] Zkittlez and/with Gelato"
-    re.compile(rf"(?i:combining[ \t]+(?:genetics[ \t]+from[ \t]+)?)({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
+    re.compile(
+        rf"(?i:combining[ \t]+(?:genetics[ \t]+from[ \t]+)?){_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
     # "comes from [two popular strains -] Zkittlez and Gelato"
-    re.compile(rf"(?i:comes?[ \t]+from[ \t]+(?:(?:two|a)[ \t]+)?(?:(?:popular|legendary|classic|iconic)[ \t]+)?(?:(?:strains?|cultivars?|parents?)[ \t]*[-:–—][ \t]*)?)({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
+    re.compile(
+        rf"(?i:comes?[ \t]+from[ \t]+(?:(?:two|a)[ \t]+)?(?:(?:popular|legendary|classic|iconic)[ \t]+)?(?:(?:strains?|cultivars?|parents?)[ \t]*[-:–—][ \t]*)?){_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
     # "two-parent cross: Zkittlez on one side and Gelato"
-    re.compile(rf"(?i:two-parent[ \t]+cross[ \t]*:[ \t]*)({_STRAIN_NAME})[ \t]+(?:(?i:on[ \t]+one[ \t]+side)[ \t]+)?(?i:and|with)[ \t]+({_STRAIN_NAME})"),
-    # "bred from Blue Dream / Haze" or "bred from Blue Dream and Haze"
-    re.compile(rf"(?i:bred[ \t]+from)[ \t]+({_STRAIN_NAME})[ \t]+(?:/|(?i:and|with))[ \t]+({_STRAIN_NAME})"),
-    # "Blue Dream crossed with Haze"
-    re.compile(rf"({_STRAIN_NAME})[ \t]+(?i:crossed[ \t]+with)[ \t]+({_STRAIN_NAME})"),
-    # "by/via crossing Blue Dream with Haze"
-    re.compile(rf"(?i:(?:by|via)[ \t]+crossing)[ \t]+({_STRAIN_NAME})[ \t]+(?i:with|and|x)[ \t]+({_STRAIN_NAME})"),
-    # "hybrid of/between Blue Dream and Haze"
-    re.compile(rf"(?i:hybrid[ \t]+(?:of|between))[ \t]+({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
-    # "descended from Blue Dream and Haze"
-    re.compile(rf"(?i:descended[ \t]+from)[ \t]+({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
-    # "Parents: Blue Dream, Haze" or "Genetics: Blue Dream and Haze"
-    re.compile(rf"(?i:parents|genetics|lineage)\s*:[ \t]*({_STRAIN_NAME}(?:[ \t]*(?:,|/|(?i:and))[ \t]+{_STRAIN_NAME}){{0,3}})"),
+    re.compile(
+        rf"(?i:two-parent[ \t]+cross[ \t]*:[ \t]*){_OPT_ART}({_STRAIN_NAME})[ \t]+(?:(?i:on[ \t]+one[ \t]+side)[ \t]+)?(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "bred from Blue Dream / Haze" or "bred from [the] Blue Dream and [the] Haze"
+    re.compile(
+        rf"(?i:bred[ \t]+from)[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?:/|(?i:and|with))[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "Blue Dream [cutting/female/male] crossed with [an/the] Haze"
+    re.compile(
+        rf"({_STRAIN_NAME})(?:[ \t]+(?i:cutting|cut|clone|female|male|mother|father))?[ \t]+(?i:crossed[ \t]+with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "by/via crossing [the] Blue Dream with [the] Haze"
+    re.compile(
+        rf"(?i:(?:by|via)[ \t]+crossing)[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:with|and|x)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "hybrid of/between [the] Blue Dream and [the] Haze"
+    re.compile(
+        rf"(?i:hybrid[ \t]+(?:of|between))[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "descended from [the] Blue Dream and [the] Haze"
+    re.compile(
+        rf"(?i:descended[ \t]+from)[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
+    # "Parents: Blue Dream, Haze" or "Lineage: Haze, Northern Lights #5, and Shiva Skunk"
+    re.compile(
+        rf"(?i:parents|genetics|lineage)\s*:[ \t]*({_STRAIN_NAME}(?:[ \t]*(?:,[ \t]*(?i:and)?|,|/|(?i:and))[ \t]+{_STRAIN_NAME}){{0,3}})"
+    ),
     # parenthetical "(Blue Dream × Haze)"
     re.compile(rf"\([ \t]*({_STRAIN_NAME})[ \t]+[×xX][ \t]+({_STRAIN_NAME})[ \t]*\)"),
-    # "is a cross of White Widow and Blueberry"
-    re.compile(rf"(?i:is[ \t]+a[ \t]+cross[ \t]+of)[ \t]+({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+({_STRAIN_NAME})"),
+    # "is a cross of [the] White Widow and [the] Blueberry"
+    re.compile(
+        rf"(?i:is[ \t]+a[ \t]+cross[ \t]+of)[ \t]+{_OPT_ART}({_STRAIN_NAME})[ \t]+(?i:and|with)[ \t]+{_OPT_ART}({_STRAIN_NAME})"
+    ),
 ]
 
-# Explicit negation cues — a sentence denying parentage ("is not simply
-# Jack Herer × Shiva Skunk", "falsely claimed", "myth") must never become
-# positive lineage evidence.
+# Explicit negation & refutation cues — scoped to the governing clause so a
+# refuted cross ("Often mistakenly listed as Jack Herer × Shiva Skunk; it is
+# actually Princess × P.94") drops ONLY the negated clause and keeps the true one.
 _SENTENCE_NEGATION_RE = re.compile(
     r"\b(?:"
     r"not\s+(?:simply|just|merely|actually|really)\b"
@@ -77,15 +112,44 @@ _SENTENCE_NEGATION_RE = re.compile(
     r"|no\s+relation\s+to\b|unrelated\s+to\b"
     r"|neither\b.+\bnor\b"
     r"|(?:false|not\s+true|myth|debunked|disproven|misattributed|falsely\s+claimed)\b"
+    r"|(?:mistakenly|wrongly|incorrectly|erroneously)\s+(?:listed|claimed|described|attributed|believed|thought|called|credited)\b"
+    r"|contrary\s+to\b"
     r")",
     re.IGNORECASE,
 )
 
 
+def _normalize_input_text(text: str) -> str:
+    """Decode HTML entities and fold Unicode quotes/spaces that otherwise
+    split cultivar names mid-token (e.g. 'Black\\u202fCherry\\u202fPie',
+    'Chemdog’s Sister', 'Neville&#x27;s Haze')."""
+    s = html.unescape(text or "")
+    s = s.replace("\u2018", "'").replace("\u2019", "'")
+    s = re.sub(r"[\u00a0\u202f\u2009]", " ", s)
+    s = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", s)
+    return s
+
+
 def _sentence_around(text: str, start: int, end: int) -> str:
-    """Return the sentence containing text[start:end]."""
-    left = max(text.rfind(".", 0, start), text.rfind("!", 0, start), text.rfind("?", 0, start), text.rfind("\n", 0, start))
-    right_candidates = [idx for idx in (text.find(".", end), text.find("!", end), text.find("?", end), text.find("\n", end)) if idx != -1]
+    """Return the clause containing text[start:end] (delimited by . ! ? ; or newline)."""
+    left = max(
+        text.rfind(".", 0, start),
+        text.rfind("!", 0, start),
+        text.rfind("?", 0, start),
+        text.rfind(";", 0, start),
+        text.rfind("\n", 0, start),
+    )
+    right_candidates = [
+        idx
+        for idx in (
+            text.find(".", end),
+            text.find("!", end),
+            text.find("?", end),
+            text.find(";", end),
+            text.find("\n", end),
+        )
+        if idx != -1
+    ]
     right = min(right_candidates) if right_candidates else len(text)
     return text[left + 1 : right].strip()
 
@@ -254,6 +318,10 @@ def infer_parent_role(parent: str, text: str) -> Optional[str]:
         (rf"{n}\s*\(\s*(?:male|father|sire|pollen\s*(?:parent|donor))\s*\)", "male"),
         (rf"{female}\s*[:\s]+{n}\b", "female"),
         (rf"{male}\s*[:\s]+{n}\b", "male"),
+        (rf"\bfemale\s+{n}\b", "female"),
+        (rf"\bmale\s+{n}\b", "male"),
+        (rf"{n}\s+(?:female|mother|dam|seed\s+parent)\b", "female"),
+        (rf"{n}\s+(?:male|father|sire|pollen\s+(?:parent|donor))\b", "male"),
         (rf"{n}\s+(?:is|as)\s+the\s+{female}", "female"),
         (rf"{n}\s+(?:is|as)\s+the\s+{male}", "male"),
         (rf"(?:mothered|mother)\s+by\s+{n}\b", "female"),
@@ -297,14 +365,19 @@ def _clean_name(name: str) -> str:
     n = re.sub(r"^\s*is\s+", "", n, flags=re.I)
     # Keep cut/pheno numbers: "Gorilla Glue #4", "Northern Lights #5",
     # "Skunk #1", "Afghani #1" are distinct historical lines, not noise.
-    # Drop trailing "strain"/"cultivar"
-    n = re.sub(r"\s+(strain|cultivar|variety|landraces?)$", "", n, flags=re.I)
+    # Drop trailing qualifiers and sex words (after infer_parent_role reads them).
+    n = re.sub(
+        r"\s+(?:strains?|cultivars?|variet(?:y|ies)|landraces?|male|female|mother|father|cutting|cut|clone)$",
+        "",
+        n,
+        flags=re.I,
+    )
     return n.strip()
 
 
 def _parse_multi(token: str) -> List[str]:
-    """Split a 'X, Y and Z' / 'X / Y' / 'X and Y' token into names."""
-    parts = re.split(r"\s*(?:,|/| and |&)\s*", token)
+    """Split a 'X, Y, and Z' / 'X / Y' / 'X and Y' token into names."""
+    parts = re.split(r"\s*(?:,\s*and\s+|,|/|\s+and\s+|&)\s*", token, flags=re.I)
     cleaned: List[str] = []
     for p in parts:
         n = _clean_name(p)
@@ -322,9 +395,9 @@ def extract_lineage(
     `result` must have keys: title, url, snippet, source (engine).
     Returns a list (possibly empty) of LineageClaim records.
     """
-    title = result.get("title", "") or ""
+    title = _normalize_input_text(result.get("title", "") or "")
     url = result.get("url", "") or ""
-    snippet = result.get("snippet", "") or ""
+    snippet = _normalize_input_text(result.get("snippet", "") or "")
     engine = result.get("source", "unknown")
     text = f"{title}\n{snippet}"
     if not text.strip():
@@ -339,18 +412,39 @@ def extract_lineage(
             if _SENTENCE_NEGATION_RE.search(sentence):
                 continue
             groups = m.groups()
+            extras: List[str] = []
             # Multi-name list pattern yields a single group
             if len(groups) == 1:
                 names = _parse_multi(groups[0])
                 if len(names) >= 2:
                     parent_a, parent_b = names[0], names[1]
+                    extras = names[2:4]
                 else:
                     continue
+            elif len(groups) >= 3:
+                parent_a, parent_b = groups[0], groups[1]
+                extras = [g for g in groups[2:4] if g]
             else:
                 parent_a, parent_b = groups[0], groups[1]
 
             parent_a = _clean_name(parent_a)
             parent_b = _clean_name(parent_b)
+            cleaned_extras: List[str] = []
+            for ex in extras:
+                ce = _clean_name(ex)
+                if (
+                    ce
+                    and not is_junk_parent_name(ce)
+                    and _looks_like_name(ce)
+                    and not _same_strain(ce, parent_a)
+                    and not _same_strain(ce, parent_b)
+                    and not (
+                        child_hint
+                        and (_same_strain(ce, child_hint) or _matches_subject_name(ce, child_hint))
+                    )
+                ):
+                    cleaned_extras.append(ce)
+            extras = cleaned_extras
 
             # Hygiene: drop prose fragments, truncated prefixes, and descendant
             # crosses where one side is the subject strain itself.
@@ -368,8 +462,10 @@ def extract_lineage(
             ):
                 continue
 
-            key = (parent_a.lower(), parent_b.lower())
-            if key in seen:
+            key = tuple(sorted([parent_a.lower(), parent_b.lower(), *(e.lower() for e in extras)]))
+            # If we already captured a 3-way tuple that contains this 2-way subset
+            # from the same snippet, skip the truncated 2-way duplicate.
+            if key in seen or any(set(key).issubset(set(prev)) for prev in seen):
                 continue
             seen.add(key)
 
@@ -384,13 +480,15 @@ def extract_lineage(
             if "×" in m.group(0) or "crossed" in m.group(0).lower():
                 base += 0.1
 
-            extras: List[str] = []
-            parent_roles = _roles_for_parents([parent_a, parent_b, *extras], text)
+            parent_roles = _roles_for_parents([parent_a, parent_b, *extras], sentence)
+            if not parent_roles:
+                parent_roles = _roles_for_parents([parent_a, parent_b, *extras], text)
             claims.append(
                 LineageClaim(
                     child=child_hint or "",
                     parent_a=parent_a,
                     parent_b=parent_b,
+                    extra_parents=extras,
                     source_url=url,
                     source_title=title[:200],
                     source_engine=engine,

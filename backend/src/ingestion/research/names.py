@@ -50,6 +50,22 @@ _ALIASES: dict[str, str] = {
     "c99": "Cinderella 99",
     "c 99": "Cinderella 99",
     "c-99": "Cinderella 99",
+    "cindy 99": "Cinderella 99",
+    "cindy-99": "Cinderella 99",
+    "p.94": "P94",
+    "silver shining haze": "Shining Silver Haze",
+    "face/off og": "Face Off OG",
+    "face-off og": "Face Off OG",
+    "faceoff og": "Face Off OG",
+    "nepali": "Nepalese",
+    "nl5": "Northern Lights #5",
+    "nl#5": "Northern Lights #5",
+    "nl #5": "Northern Lights #5",
+    "northern lights 5": "Northern Lights #5",
+    "skunk 1": "Skunk #1",
+    "skunk #1": "Skunk #1",
+    "gg4": "Gorilla Glue #4",
+    "gg#4": "Gorilla Glue #4",
     "cherrypie": "Cherry Pie",
     "star dawg": "Stardawg",
     "star-dawg": "Stardawg",
@@ -192,7 +208,7 @@ def is_junk_parent_name(name: str) -> bool:
 _CANNABIS_HINTS = (
     "cannabis", "marijuana", "hemp", "thc", "cbd", "terpene",
     "indica", "sativa", "ruderalis", "strain", "cultivar", "kush",
-    "haze", "kush", "genetics", "breed", "hybrid",
+    "haze", "genetics", "breed", "hybrid",
 )
 
 

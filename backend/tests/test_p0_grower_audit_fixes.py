@@ -339,3 +339,213 @@ class TestKbSearchAliasesAndEvidenceP0Fixes:
         node = kb.get_strain("empty-cut")
         assert node["data"]["confidence"] == 0.0
         assert node["data"]["trust_tier"] == "ANECDOTAL"
+
+
+class TestBreederCorpusAuditP05Fixes:
+    """Regression suite grounded in the parallel Breeder Corpus Audit (t5x)."""
+
+    def test_three_way_uppercase_x_cross_preserves_all_three_parents(self):
+        claims = extract_lineage(
+            "Super Silver Haze",
+            {
+                "title": "Super Silver Haze",
+                "url": "https://example.test/ssh",
+                "snippet": "Super Silver Haze is created through crossing Skunk #1 X Northern Lights #5 X Haze strains.",
+                "source": "searxng",
+            },
+        )
+        assert claims
+        parents = {claims[0].parent_a, claims[0].parent_b, *claims[0].extra_parents}
+        assert parents == {"Skunk #1", "Northern Lights #5", "Haze"}
+
+    def test_three_way_comma_oxford_and_retains_extra_parent(self):
+        claims = extract_lineage(
+            "Jack Herer",
+            {
+                "title": "Jack Herer",
+                "url": "https://example.test/jh",
+                "snippet": "Lineage: Haze, Northern Lights #5, and Shiva Skunk",
+                "source": "searxng",
+            },
+        )
+        assert claims
+        parents = {claims[0].parent_a, claims[0].parent_b, *claims[0].extra_parents}
+        assert parents == {"Haze", "Northern Lights #5", "Shiva Skunk"}
+
+    def test_slash_name_and_trailing_male_role(self):
+        claims = extract_lineage(
+            "Oregon Lemons",
+            {
+                "title": "Oregon Lemons",
+                "url": "https://example.test/ol",
+                "snippet": "Oregon Lemons is Lemon Diesel cutting crossed with the Face/Off OG Bx1 Male.",
+                "source": "searxng",
+            },
+        )
+        assert claims
+        c = claims[0]
+        assert {c.parent_a, c.parent_b} == {"Lemon Diesel", "Face/Off OG Bx1"}
+        assert c.parent_roles.get("Face/Off OG Bx1") == "male"
+
+    def test_lowercase_articles_do_not_break_prose_triggers(self):
+        c1 = extract_lineage(
+            "Girl Scout Cookies",
+            {
+                "title": "GSC",
+                "url": "https://example.test/gsc",
+                "snippet": "GSC is Durban Poison crossed with an OG Kush.",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"Durban Poison", "OG Kush"} for c in c1)
+
+        c2 = extract_lineage(
+            "Triangle Kush",
+            {
+                "title": "Triangle Kush",
+                "url": "https://example.test/tk",
+                "snippet": "An Indica-dominant cross of Emerald Triangle and the Hindu Kush.",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"Emerald Triangle", "Hindu Kush"} for c in c2)
+
+    def test_unicode_whitespace_curly_quotes_and_html_entities(self):
+        c1 = extract_lineage(
+            "Black Cherry Punch",
+            {
+                "title": "Black Cherry Punch",
+                "url": "https://example.test/bcp",
+                "snippet": "Black Cherry Punch is a cross of Purple Punch × Black\u202fCherry\u202fPie.",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"Purple Punch", "Black Cherry Pie"} for c in c1)
+
+        c2 = extract_lineage(
+            "Bubble Chem",
+            {
+                "title": "Bubble Chem",
+                "url": "https://example.test/bc",
+                "snippet": "Bubble Chem (Chemdog’s Sister x Sag's Bubbleberry)",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"Chemdog's Sister", "Sag's Bubbleberry"} for c in c2)
+
+        c3 = extract_lineage(
+            "Ghost Train",
+            {
+                "title": "Ghost Train",
+                "url": "https://example.test/gt",
+                "snippet": "Neville&#x27;s Haze × Ghost OG",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"Neville's Haze", "Ghost OG"} for c in c3)
+
+    def test_contrast_clause_drops_negated_and_keeps_true_dotted_parent(self):
+        claims = extract_lineage(
+            "Cinderella 99",
+            {
+                "title": "Cinderella 99",
+                "url": "https://example.test/c99",
+                "snippet": "Often mistakenly listed as Jack Herer × Shiva Skunk; Cinderella 99 is actually Princess (female) × P.94 (male).",
+                "source": "searxng",
+            },
+        )
+        assert claims
+        assert not any(
+            "Jack Herer" in (c.parent_a, c.parent_b) for c in claims
+        )
+        hit = next(
+            (c for c in claims if {c.parent_a, c.parent_b} == {"Princess", "P.94"}),
+            None,
+        )
+        assert hit is not None
+        assert hit.parent_roles == {"Princess": "female", "P.94": "male"}
+
+    def test_leading_apostrophe_and_digit_cut_names(self):
+        c1 = extract_lineage(
+            "Sour Diesel",
+            {
+                "title": "Sour Diesel",
+                "url": "https://example.test/sd",
+                "snippet": "Sour Diesel = '91 Chemdog x Mass Super Skunk",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"'91 Chemdog", "Mass Super Skunk"} for c in c1)
+
+        c2 = extract_lineage(
+            "Blueberry Headband",
+            {
+                "title": "Blueberry Headband",
+                "url": "https://example.test/bh",
+                "snippet": "Blueberry Headband is a cross of 707 Headband and Blueberry.",
+                "source": "searxng",
+            },
+        )
+        assert any({c.parent_a, c.parent_b} == {"707 Headband", "Blueberry"} for c in c2)
+
+    def test_empty_host_http_returns_none_in_agreement_and_searxng_fills_limit(self, monkeypatch):
+        from src.graph.agreement import independent_domains, registrable_domain
+
+        assert registrable_domain("http:///go/v1/AVkqgw123") is None
+        assert independent_domains(["http:///go/v1/a", "http:///go/v1/b"]) == set()
+
+        class _Resp:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {
+                    "results": [
+                        {"title": "Bad1", "url": "http:///go/v1/a", "content": "x"},
+                        {"title": "Bad2", "url": "http:///go/v1/b", "content": "x"},
+                        {"title": "Good1", "url": "https://leafly.com/strains/runtz", "content": "x"},
+                        {"title": "Good2", "url": "https://seedfinder.eu/en/strain-info/Runtz/Cookies/", "content": "x"},
+                    ]
+                }
+
+        class _Client:
+            def __init__(self, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+            def get(self, url, params=None):
+                return _Resp()
+
+        monkeypatch.setattr(providers_mod.httpx, "Client", _Client)
+        out = SearXNGProvider("http://searx.local").search("Runtz", limit=2)
+        assert len(out) == 2
+        assert [r.url for r in out] == [
+            "https://leafly.com/strains/runtz",
+            "https://seedfinder.eu/en/strain-info/Runtz/Cookies/",
+        ]
+
+    def test_recompute_never_materializes_self_loop(self):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Chemdawg")
+            kb.record_lineage_observation(
+                conn, "Chemdawg", "Chemdawg", "https://example.test/loop", confidence=0.8
+            )
+            kb.recompute(conn)
+            edges = conn.execute(
+                "SELECT * FROM lineage_edges WHERE child_slug='chemdawg' AND parent_slug='chemdawg'"
+            ).fetchall()
+        assert edges == []
+
+    def test_llm_extractor_dot_slash_anchoring_and_semicolon_contrast(self):
+        from src.ingestion.research.llm_extractor import _evidence_grounded, _name_anchored
+
+        assert _name_anchored("P94", "Original formula: Princess x P.94")
+        assert _name_anchored("Face Off OG", "Lemon Diesel x Face/Off OG BX1")
+        assert _evidence_grounded(
+            "it is Princess x P.94",
+            "Cinderella 99 is not simply Jack Herer x Shiva Skunk; it is Princess x P.94.",
+        )

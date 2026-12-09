@@ -724,6 +724,7 @@ def recompute(conn: sqlite3.Connection) -> None:
             "FROM lineage_sources WHERE NOT quarantined"
         ).fetchall()
         if _c(r["child_slug"]) in existing_strains
+        and _c(r["child_slug"]) != _c(r["parent_slug"])
     ]
 
     # parent-sets per child → disagreement detection

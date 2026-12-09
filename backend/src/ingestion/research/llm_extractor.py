@@ -164,12 +164,25 @@ def _name_anchored(name: str, anchor: str) -> bool:
     tokens = _alnum_tokens(name)
     if not tokens:
         return False
+    lower_anchor = (anchor or "").lower()
     pattern = (
         r"(?<![a-z0-9])"
-        + r"[\s\-_'’#]*".join(re.escape(t) for t in tokens)
+        + r"[\s\-_'’#./]*".join(re.escape(t) for t in tokens)
         + r"(?![a-z0-9])"
     )
-    return re.search(pattern, (anchor or "").lower()) is not None
+    if re.search(pattern, lower_anchor) is not None:
+        return True
+    # Also split letter/digit boundaries across punctuation ONLY ("P94" → "P.94",
+    # "NL5" → "NL#5" / "NL-5"), without permitting arbitrary whitespace ("G13" ≠ "G 13").
+    split_tokens = re.findall(r"[a-z]+|[0-9]+", (name or "").lower())
+    if split_tokens and split_tokens != tokens:
+        split_pattern = (
+            r"(?<![a-z0-9])"
+            + r"[.\-#/]+".join(re.escape(t) for t in split_tokens)
+            + r"(?![a-z0-9])"
+        )
+        return re.search(split_pattern, lower_anchor) is not None
+    return False
 
 
 # Explicit parentage-negation cues. Evidence that says the child is NOT a
@@ -191,8 +204,9 @@ def _evidence_negated(evidence: str) -> bool:
     return bool(_PARENTAGE_NEGATION_RE.search(evidence or ""))
 
 
-# Sentence boundaries inside a cited title+snippet.
-_SENTENCE_SPLIT_RE = re.compile(r"[.!?\n]+")
+# Clause/sentence boundaries inside a cited title+snippet (semicolon splits
+# contrast clauses like "not simply A x B; it is C x D").
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?;|\n]+")
 # Generic negation words. Used to catch a source sentence that negates the
 # claim while the LLM's quote conveniently omitted the negation.
 _NEGATION_WORD_RE = re.compile(

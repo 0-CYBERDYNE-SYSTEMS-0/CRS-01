@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -228,7 +228,9 @@ class SearXNGProvider:
             return []
 
         results: List[ProviderResult] = []
-        for r in (data.get("results") or [])[:limit]:
+        for r in data.get("results") or []:
+            if len(results) >= limit:
+                break
             if not isinstance(r, dict):
                 continue
             url = (r.get("url") or "").strip()
@@ -466,7 +468,7 @@ class WikipediaProvider:
                         break
                     r2 = self._get_with_retry(
                         client,
-                        f"https://en.wikipedia.org/api/rest_v1/page/summary/{title.replace(' ', '_')}",
+                        f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(title.replace(' ', '_'), safe='')}",
                     )
                     if r2 is None or r2.status_code != 200:
                         continue

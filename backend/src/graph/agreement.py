@@ -211,6 +211,8 @@ def registrable_domain(url: str) -> Optional[str]:
     except Exception:
         host = ""
     if not host:
+        if parsed.scheme.lower() in ("http", "https"):
+            return None
         return url.lower() or None
     labels = [l for l in host.split(".") if l]
     if not labels:
