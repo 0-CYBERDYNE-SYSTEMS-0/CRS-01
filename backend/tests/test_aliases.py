@@ -102,23 +102,36 @@ class TestAliasCollapse:
 
 class TestAliasAwareResolve:
     def test_safe_alias_attaches_without_curator(self):
-        """chem-d is a high-precision builtin; if Chemdawg exists it must
-        not spawn a sibling node or sit in the gate."""
+        """chem-dog is a high-precision spelling variant; if Chemdawg exists it
+        must not spawn a sibling node or sit in the gate."""
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Chemdawg")
+        _merge(
+            "GMO",
+            ["Chem Dog"],
+            "https://src.test/gmo-safe",
+            "alias-run-safe",
+        )
+        assert kb.get_strain("chem-dog")["id"] == "chemdawg"
+        with kb.connect() as conn:
+            slugs = [r["slug"] for r in conn.execute("SELECT slug FROM strains")]
+        assert "chem-dog" not in slugs
+        assert kb.stats()["pending_parent_observations"] == 0
+        hood = kb.get_neighborhood("gmo", depth=1)
+        assert any(e["target"] == "chemdawg" for e in hood["edges"])
+
+    def test_chem_d_does_not_collapse_onto_generic_chemdawg(self):
+        """Chem D is a distinct historic clone-only cut — never auto-aliased onto Chemdawg."""
         with kb.connect() as conn:
             kb.upsert_strain(conn, "Chemdawg")
         _merge(
             "GMO",
             ["Chem D"],
-            "https://src.test/gmo-safe",
-            "alias-run-safe",
+            "https://src.test/gmo-chemd",
+            "alias-run-chemd",
         )
-        assert kb.get_strain("chem-d")["id"] == "chemdawg"
-        with kb.connect() as conn:
-            slugs = [r["slug"] for r in conn.execute("SELECT slug FROM strains")]
-        assert "chem-d" not in slugs
-        assert kb.stats()["pending_parent_observations"] == 0
-        hood = kb.get_neighborhood("gmo", depth=1)
-        assert any(e["target"] == "chemdawg" for e in hood["edges"])
+        assert kb.get_strain("chem-d") is None
+        assert kb.stats()["pending_parent_observations"] == 1
 
     def test_alias_resolve_does_not_materialize_pending_slug(self, client):
         # chem-91 is NOT a builtin alias, so it stays gated until a curator

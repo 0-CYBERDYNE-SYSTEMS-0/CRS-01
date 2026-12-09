@@ -84,9 +84,23 @@ _SAFE_ALIASES: Dict[str, str] = {
     "gs-cookies": "girl-scout-cookies",
     "girl-scout-cookie": "girl-scout-cookies",
     "chem-dog": "chemdawg",
-    "chem-d": "chemdawg",
     "chemdog": "chemdawg",
-    "chemdawg-d": "chemdawg",
+    # Distinct historic Chem cuts attach only to their own canonical cut,
+    # never collapsing onto generic Chemdawg.
+    "chemdog-d": "chem-d",
+    "chemdawg-d": "chem-d",
+    "chem-91": "chemdog-91",
+    "chemdawg-91": "chemdog-91",
+    "brazil-sativa": "brazilian-sativa",
+    "afghan": "afghani",
+    "indigenous-afghan": "afghani",
+    "trianglekush": "triangle-kush",
+    "c-99": "cinderella-99",
+    "c99": "cinderella-99",
+    "cherrypie": "cherry-pie",
+    "star-dawg": "stardawg",
+    "garlic-cookies": "gmo",
+    "gmo-cookies": "gmo",
     "sour-d": "sour-diesel",
     "sour-deisel": "sour-diesel",
     "gdp": "granddaddy-purple",
@@ -797,18 +811,11 @@ def recompute(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE IF EXISTS lineage_edges")
     conn.execute("ALTER TABLE lineage_edges_tmp RENAME TO lineage_edges")
 
-    # Recompute strain tiers + confidences. Children with lineage history
-    # but NO surviving (non-quarantined) edges must also re-derive —
-    # otherwise quarantining a child's last observation leaves a stale
-    # CONTRADICTED/COMMUNITY_CONSENSUS verdict on it forever.
-    history = [
-        r
-        for r in conn.execute(
-            "SELECT DISTINCT child_slug FROM lineage_sources"
-        ).fetchall()
-        if _c(r["child_slug"]) in existing_strains
-    ]
-    tier_slugs = set(child_parents) | {_c(r["child_slug"]) for r in history}
+    # Recompute strain tiers + confidences across ALL strains. Strains with
+    # NO surviving (non-quarantined) lineage edges have no derived lineage
+    # evidence: curated tiers stand untouched, while uncurated rows fall back
+    # to ANECDOTAL with 0.0 confidence (honest absence — never a fabricated 50%).
+    tier_slugs = set(existing_strains) | set(child_parents)
     for slug in tier_slugs:
         edges = conn.execute(
             "SELECT agreement, avg_confidence FROM lineage_edges WHERE child_slug=?",
@@ -819,12 +826,12 @@ def recompute(conn: sqlite3.Connection) -> None:
         ).fetchone()
         has_curated = curated is not None and curated["curated_tier"]
         if not edges:
-            # Every observation quarantined (or none survived): no machine
+            # Every observation quarantined (or none observed): no machine
             # verdict remains. Curated tiers stand untouched; anything else
-            # falls back to the honest floor, ANECDOTAL.
+            # falls back to the honest floor, ANECDOTAL + 0.0 confidence.
             if not has_curated:
                 conn.execute(
-                    "UPDATE strains SET trust_tier='ANECDOTAL' WHERE slug=?",
+                    "UPDATE strains SET trust_tier='ANECDOTAL', confidence=0.0 WHERE slug=?",
                     (slug,),
                 )
             continue
@@ -1159,6 +1166,7 @@ def _claim_node(row: sqlite3.Row) -> Dict[str, Any]:
         "data": {
             "type": row["type"],
             "value": row["value"],
+            "child_slug": row["child_slug"],
             "trust_tier": row["trust_tier"],
             "confidence": row["confidence"],
             "source_url": row["source_url"],
@@ -1275,6 +1283,8 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                 nodes[s] = _strain_node(rows[s], relation_for(s))
 
         # Lineage edges among visited nodes, agreement-colored.
+        consulted_sources: Set[str] = set()
+        subject_sources: Set[str] = set()
         for e in edges_rows:
             if e["child_slug"] in visited and e["parent_slug"] in visited:
                 color = {
@@ -1283,6 +1293,12 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                     "disagreement": "red",
                 }.get(e["agreement"], "amber")
                 role = e["role"] if "role" in e.keys() else None
+                edge_sources = json.loads(e["sources"])
+                for u in edge_sources:
+                    if u:
+                        consulted_sources.add(u)
+                        if e["child_slug"] == norm:
+                            subject_sources.add(u)
                 edges.append({
                     "id": f"e::{e['child_slug']}::{e['parent_slug']}",
                     "source": e["child_slug"],
@@ -1293,7 +1309,7 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                         "source_count": e["source_count"],
                         "domain_count": e["domain_count"],
                         "source_domains": json.loads(e["source_domains"]),
-                        "sources": json.loads(e["sources"]),
+                        "sources": edge_sources,
                         "agreement": e["agreement"],
                         "color": color,
                         "role": role,
@@ -1322,7 +1338,6 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
         # by neighbors: a depth-2 hub like the cookies family can hold more
         # claims than the limit, which would otherwise truncate the subject's
         # parent accounts out of its own dossier.
-        consulted_sources: Set[str] = set()
         if depth > 0:
             subject_claims = conn.execute(
                 "SELECT c.*, s.wayback_url AS wayback_url, s.title AS source_title, "
@@ -1355,6 +1370,8 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
                 claim_child_by_id[cr["id"]] = cr["child_slug"]
                 if cr["source_url"]:
                     consulted_sources.add(cr["source_url"])
+                    if cr["child_slug"] == norm:
+                        subject_sources.add(cr["source_url"])
                 edges.append({
                     "id": f"e::claim::{cr['id']}",
                     "source": cn["id"],
@@ -1382,9 +1399,13 @@ def get_neighborhood(slug: str, depth: int) -> Dict[str, Any]:
             "node_count": len(nodes),
             "edge_count": len(edges),
             "trust_distribution": trust_dist,
-            # DISTINCT non-empty claim.source_url rows across the claims
-            # included in this payload — how many places the dossier drew on.
+            # DISTINCT non-empty source URLs across every edge + claim in this
+            # payload, and their independent registrable domains — derived from
+            # the same set so independent_domains <= sources_consulted always.
             "sources_consulted": len(consulted_sources),
+            "independent_domains": len(independent_domains(consulted_sources)),
+            "subject_sources_count": len(subject_sources),
+            "subject_independent_domains": len(independent_domains(subject_sources)),
             "node_types": {
                 "Strain": sum(1 for n in nodes.values() if n["type"] == "Strain"),
                 "Person": sum(1 for n in nodes.values() if n["type"] == "Person"),
@@ -1523,6 +1544,56 @@ def edge_evidence(child_slug: str) -> List[Dict[str, Any]]:
         e["parent"],
     ))
     return edges_out
+
+
+def quarantined_observations(child_slug: str) -> List[Dict[str, Any]]:
+    """All quarantined lineage_sources rows for a child (both human-quarantined
+    and unresolved-parent gated), newest first, so curators can inspect and
+    restore them without touching the append-only store."""
+    requested = normalize_slug(child_slug)
+    with connect() as conn:
+        amap = _alias_map(conn)
+        norm = _canon_slug(amap, requested)
+        child_spellings = {norm} | {s for s, c in amap.items() if c == norm}
+        placeholders = ",".join("?" * len(child_spellings))
+        rows = conn.execute(
+            "SELECT ls.child_slug, ls.parent_slug, ls.source_url, ls.source_title, "
+            "ls.engine, ls.confidence, ls.excerpt, ls.observed_at, ls.role, "
+            "ls.quarantine_reason, s.wayback_url, s.source_kind "
+            "FROM lineage_sources ls "
+            "LEFT JOIN sources s ON s.url = ls.source_url "
+            f"WHERE ls.child_slug IN ({placeholders}) AND ls.quarantined = 1 "
+            "ORDER BY ls.observed_at DESC, ls.parent_slug ASC, ls.source_url ASC",
+            tuple(child_spellings),
+        ).fetchall()
+        parent_slugs = sorted({_canon_slug(amap, r["parent_slug"]) for r in rows})
+        parent_names: Dict[str, str] = {}
+        if parent_slugs:
+            for r in conn.execute(
+                f"SELECT slug, name FROM strains WHERE slug IN ({','.join('?' * len(parent_slugs))})",
+                tuple(parent_slugs),
+            ):
+                parent_names[r["slug"]] = r["name"]
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        canon_parent = _canon_slug(amap, r["parent_slug"])
+        out.append({
+            "child_slug": r["child_slug"],
+            "parent": canon_parent,
+            "raw_parent_slug": r["parent_slug"],
+            "parent_name": parent_names.get(canon_parent, _slug_display_name(r["parent_slug"])),
+            "source_url": r["source_url"],
+            "source_title": r["source_title"],
+            "engine": r["engine"],
+            "confidence": r["confidence"],
+            "excerpt": r["excerpt"],
+            "observed_at": r["observed_at"],
+            "role": r["role"] if "role" in r.keys() else None,
+            "quarantine_reason": r["quarantine_reason"],
+            "wayback_url": r["wayback_url"],
+            "source_kind": r["source_kind"],
+        })
+    return out
 
 
 def strain_conflicts(child_slug: str) -> List[Dict[str, Any]]:
@@ -1753,19 +1824,37 @@ def set_observation_quarantined(
             "WHERE child_slug=? AND parent_slug=? AND source_url=?",
             (flag, reason, norm_child, norm_parent, source_url),
         )
+        amap = _alias_map(conn)
+        canon_child = _canon_slug(amap, norm_child)
+        canon_parent = _canon_slug(amap, norm_parent)
+        child_spellings = {norm_child, canon_child} | {
+            s for s, c in amap.items() if c == canon_child
+        }
+        parent_spellings = {norm_parent, canon_parent} | {
+            s for s, c in amap.items() if c == canon_parent
+        }
+        if cur.rowcount == 0:
+            c_ph = ",".join("?" * len(child_spellings))
+            p_ph = ",".join("?" * len(parent_spellings))
+            cur = conn.execute(
+                f"UPDATE lineage_sources SET quarantined=?, quarantine_reason=? "
+                f"WHERE child_slug IN ({c_ph}) AND parent_slug IN ({p_ph}) AND source_url=?",
+                (flag, reason, *child_spellings, *parent_spellings, source_url),
+            )
         if cur.rowcount == 0:
             raise KeyError(
                 f"no observation row for ({norm_child}, {norm_parent}, {source_url})"
             )
         # Matching LINEAGE claims from the same URL follow the observation.
+        c_ph = ",".join("?" * len(child_spellings))
         conn.execute(
-            "UPDATE claims SET quarantined=?, quarantine_reason=? "
-            "WHERE child_slug=? AND type='LINEAGE' AND source_url=?",
-            (flag, reason, norm_child, source_url),
+            f"UPDATE claims SET quarantined=?, quarantine_reason=? "
+            f"WHERE child_slug IN ({c_ph}) AND type='LINEAGE' AND source_url=?",
+            (flag, reason, *child_spellings, source_url),
         )
         if not quarantined:
             parent_row = conn.execute(
-                "SELECT slug FROM strains WHERE slug=?", (norm_parent,)
+                "SELECT slug FROM strains WHERE slug=?", (canon_parent,)
             ).fetchone()
             if parent_row is None and lookup_canonical_slug(conn, norm_parent) is None:
                 conn.execute(
@@ -1776,17 +1865,18 @@ def set_observation_quarantined(
                 )
         recompute(conn)
         strain = conn.execute(
-            "SELECT * FROM strains WHERE slug=?", (norm_child,)
+            "SELECT * FROM strains WHERE slug=?", (canon_child,)
         ).fetchone()
+        p_ph = ",".join("?" * len(parent_spellings))
         remaining = conn.execute(
-            "SELECT COUNT(*) AS c FROM lineage_sources "
-            "WHERE child_slug=? AND parent_slug=? AND NOT quarantined",
-            (norm_child, norm_parent),
+            f"SELECT COUNT(*) AS c FROM lineage_sources "
+            f"WHERE child_slug IN ({c_ph}) AND parent_slug IN ({p_ph}) AND NOT quarantined",
+            (*child_spellings, *parent_spellings),
         ).fetchone()["c"]
         edge = conn.execute(
             "SELECT agreement, source_count, domain_count FROM lineage_edges "
             "WHERE child_slug=? AND parent_slug=?",
-            (norm_child, norm_parent),
+            (canon_child, canon_parent),
         ).fetchone()
     return {
         **(_strain_summary_row(strain) if strain else {
@@ -2223,33 +2313,47 @@ def list_sources(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
     }
 
 
+def _fold_search(text: str) -> Tuple[str, str]:
+    """Return (space_folded, compact_alnum) forms so 'Chem D', 'chem-d',
+    'C99', 'c-99', 'Chem 91', 'TriangleKush' match regardless of hyphens,
+    spaces, underscores, or apostrophes."""
+    spaced = re.sub(r"[-_'’\s]+", " ", (text or "").lower()).strip()
+    compact = re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+    return spaced, compact
+
+
 def search_strains(q: str, limit: int = 8) -> Dict[str, Any]:
-    """Substring search with the 3/2/1 scoring used by the old catalog."""
-    needle = (q or "").strip().lower()
-    if not needle:
+    """Substring search with punctuation/hyphen/space normalization and 3/2/1 scoring."""
+    needle_raw = (q or "").strip().lower()
+    needle, needle_compact = _fold_search(needle_raw)
+    if not needle and not needle_compact:
         return {"query": q, "matches": []}
     with connect() as conn:
         rows = conn.execute("SELECT * FROM strains").fetchall()
     scored: List[Tuple[int, Dict[str, Any]]] = []
     for r in rows:
-        name = (r["name"] or "").lower()
-        slug = r["slug"]
         aliases = _parse_aliases_json(
             r["aliases_json"] if "aliases_json" in r.keys() else None
         )
+        candidates = [r["name"] or "", r["slug"], *aliases]
+        folded = [_fold_search(c) for c in candidates if c]
         score = 0
-        if needle == name or needle == slug or needle in aliases:
+        if any(
+            (needle and sp == needle)
+            or (needle_compact and cp == needle_compact)
+            for sp, cp in folded
+        ):
             score = 3
-        elif (
-            name.startswith(needle)
-            or slug.startswith(needle)
-            or any(a.startswith(needle) for a in aliases)
+        elif any(
+            (needle and sp.startswith(needle))
+            or (len(needle_compact) >= 2 and cp.startswith(needle_compact))
+            for sp, cp in folded
         ):
             score = 2
-        elif (
-            needle in name
-            or needle in slug
-            or any(needle in a for a in aliases)
+        elif any(
+            (needle and needle in sp)
+            or (len(needle_compact) >= 3 and needle_compact in cp)
+            for sp, cp in folded
         ):
             score = 1
         if score > 0:

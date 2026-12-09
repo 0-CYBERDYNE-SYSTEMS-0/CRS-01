@@ -39,17 +39,23 @@ def _require_strain(slug: str) -> Dict[str, Any]:
 
 
 @router.get("/strains/{slug}/evidence")
-async def get_strain_evidence(slug: str):
+async def get_strain_evidence(slug: str, include_quarantined: bool = False):
     """All raw observations behind every lineage edge of a strain,
     grouped by parent, newest first. Nothing is hidden: excerpt, engine,
-    confidence and observed_at are included per observation."""
+    confidence and observed_at are included per observation. When
+    ``include_quarantined=true``, also returns quarantined observations
+    (human-quarantined and unresolved-parent gated) so curators can audit
+    and restore them."""
     strain = _require_strain(slug)
     canonical = str(strain["data"]["slug"])
-    return {
+    payload: Dict[str, Any] = {
         "slug": canonical,
         "child_name": strain["data"]["name"],
         "edges": kb.edge_evidence(canonical),
     }
+    if include_quarantined:
+        payload["quarantined_observations"] = kb.quarantined_observations(canonical)
+    return payload
 
 
 @router.get("/strains/{slug}/conflicts")

@@ -157,3 +157,185 @@ class TestProviderAndOrchestratorP0Fixes:
         assert any({c.parent_a, c.parent_b} == {"Zkittlez", "Gelato"} for c in run.lineage_claims)
         first_row = json.loads(ledger.read_text().splitlines()[0])
         assert first_row["completed_at"] > 0
+
+
+class TestKbSearchAliasesAndEvidenceP0Fixes:
+    def test_search_normalizes_hyphens_spaces_and_aliases(self, client):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Cinderella 99")
+            kb.upsert_strain(conn, "Chemdog 91")
+            kb.upsert_strain(conn, "GMO")
+            kb.upsert_strain(conn, "Chem D")
+            kb.upsert_strain(conn, "Triangle Kush")
+        # Safe aliases seed on next connect()
+        for query, expected_slug in [
+            ("C99", "cinderella-99"),
+            ("c-99", "cinderella-99"),
+            ("Chem 91", "chemdog-91"),
+            ("Chem D", "chem-d"),
+            ("chemdog d", "chem-d"),
+            ("Garlic Cookies", "gmo"),
+            ("TriangleKush", "triangle-kush"),
+        ]:
+            matches = client.get(f"/api/v1/graph/strains/search?q={query}").json()["matches"]
+            assert any(m["slug"] == expected_slug for m in matches), (
+                f"query {query!r} missed {expected_slug!r}: {matches}"
+            )
+
+    def test_white_widow_brazil_sativa_alias_reaches_consensus(self):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Brazilian Sativa")
+            kb.upsert_strain(conn, "South Indian Indica")
+        kb.merge_research_run({
+            "query": "White Widow",
+            "run_id": "ww-p0-1",
+            "started_at": 1724000000,
+            "completed_at": 1724000001,
+            "providers_used": ["t"],
+            "sources_visited": [],
+            "lineage_claims": [
+                {
+                    "child": "White Widow",
+                    "parent_a": "Brazil Sativa",
+                    "parent_b": "South Indian Indica",
+                    "source_url": "https://allbud.com/strains/white-widow",
+                    "source_title": "AllBud",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Brazil Sativa X South Indian Indica",
+                    "confidence": 0.75,
+                },
+                {
+                    "child": "White Widow",
+                    "parent_a": "Brazilian Sativa",
+                    "parent_b": "South Indian Indica",
+                    "source_url": "https://en.wikipedia.org/wiki/White_Widow_(cannabis)",
+                    "source_title": "Wikipedia",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Brazilian Sativa × South Indian Indica",
+                    "confidence": 0.8,
+                },
+            ],
+            "strain_meta": {},
+        })
+        ww = kb.get_strain("white-widow")
+        assert ww["data"]["trust_tier"] == "COMMUNITY_CONSENSUS"
+        assert kb.strain_conflicts("white-widow") == []
+
+    def test_neighborhood_domain_and_source_counts_never_contradict(self, client):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Zkittlez")
+            kb.upsert_strain(conn, "Gelato")
+        kb.merge_research_run({
+            "query": "Runtz",
+            "run_id": "runtz-counts",
+            "started_at": 1724000000,
+            "completed_at": 1724000001,
+            "providers_used": ["t"],
+            "sources_visited": [],
+            "lineage_claims": [
+                {
+                    "child": "Runtz",
+                    "parent_a": "Zkittlez",
+                    "parent_b": "Gelato",
+                    "source_url": "https://leafly.com/strains/runtz",
+                    "source_title": "Leafly",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Zkittlez x Gelato",
+                    "confidence": 0.8,
+                },
+                {
+                    "child": "Runtz",
+                    "parent_a": "Zkittlez",
+                    "parent_b": "Gelato",
+                    "source_url": "https://seedfinder.eu/en/strain-info/Runtz/Cookies/",
+                    "source_title": "SeedFinder",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Zkittlez x Gelato",
+                    "confidence": 0.8,
+                },
+            ],
+            "strain_meta": {},
+        })
+        hood = client.get("/api/v1/graph/strains/runtz/neighborhood?depth=1").json()
+        st = hood["stats"]
+        assert st["independent_domains"] <= st["sources_consulted"]
+        assert st["subject_independent_domains"] <= st["subject_sources_count"]
+        assert st["subject_independent_domains"] == 2
+        claim_nodes = [n for n in hood["nodes"] if n["type"] == "Claim"]
+        assert all(n["data"].get("child_slug") == "runtz" for n in claim_nodes)
+
+    def test_evidence_include_quarantined_and_restore_roundtrip(self, client):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Brazilian Sativa")
+            kb.upsert_strain(conn, "South Indian Indica")
+        kb.merge_research_run({
+            "query": "White Widow",
+            "run_id": "ww-q-rt",
+            "started_at": 1724000000,
+            "completed_at": 1724000001,
+            "providers_used": ["t"],
+            "sources_visited": [],
+            "lineage_claims": [
+                {
+                    "child": "White Widow",
+                    "parent_a": "Brazil Sativa",
+                    "parent_b": "South Indian Indica",
+                    "source_url": "https://allbud.com/strains/white-widow",
+                    "source_title": "AllBud",
+                    "source_engine": "t",
+                    "snippet_excerpt": "Brazil Sativa X South Indian Indica",
+                    "confidence": 0.75,
+                },
+            ],
+            "strain_meta": {},
+        })
+        # Quarantine using canonical parent slug even though raw row recorded alias slug
+        q_resp = client.post(
+            "/api/v1/graph/observations/quarantine",
+            json={
+                "child_slug": "white-widow",
+                "parent_slug": "brazilian-sativa",
+                "source_url": "https://allbud.com/strains/white-widow",
+                "quarantined": True,
+            },
+        )
+        assert q_resp.status_code == 200, q_resp.text
+        ev = client.get(
+            "/api/v1/graph/strains/white-widow/evidence?include_quarantined=true"
+        ).json()
+        assert len(ev["quarantined_observations"]) == 1
+        assert ev["quarantined_observations"][0]["parent"] == "brazilian-sativa"
+
+        # Restore works cleanly too
+        r_resp = client.post(
+            "/api/v1/graph/observations/quarantine",
+            json={
+                "child_slug": "white-widow",
+                "parent_slug": "brazilian-sativa",
+                "source_url": "https://allbud.com/strains/white-widow",
+                "quarantined": False,
+            },
+        )
+        assert r_resp.status_code == 200, r_resp.text
+        ev_after = client.get(
+            "/api/v1/graph/strains/white-widow/evidence?include_quarantined=true"
+        ).json()
+        assert ev_after["quarantined_observations"] == []
+
+    def test_zero_edge_strain_reports_zero_confidence_after_recompute(self):
+        from src.graph import kb
+
+        with kb.connect() as conn:
+            kb.upsert_strain(conn, "Empty Cut")
+            kb.recompute(conn)
+        node = kb.get_strain("empty-cut")
+        assert node["data"]["confidence"] == 0.0
+        assert node["data"]["trust_tier"] == "ANECDOTAL"
