@@ -137,6 +137,21 @@ def test_openrouter_base_url_prefers_openrouter_key(monkeypatch):
     assert api_key == "sk-or-right"
 
 
+def test_tailscale_cgnat_local_llm_works_without_leaking_cloud_keys(monkeypatch):
+    monkeypatch.delenv("CRS_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("CRS_LLM_BASE_URL", "http://100.72.41.118:8012/v1")
+    monkeypatch.setenv("CRS_LLM_MODEL", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-cloud-must-not-forward")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-must-not-forward")
+
+    assert llm_mod._is_local_url("http://100.72.41.118:8012/v1") is True
+    assert llm_mod.llm_configured() is True
+    base_url, api_key, model = llm_mod._provider_config()
+    assert base_url == "http://100.72.41.118:8012/v1"
+    assert api_key == ""
+    assert model == "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+
+
 def test_stats_endpoint_exposes_runtime_diagnostics(client):
     body = client.get("/api/v1/graph/stats").json()
     rt = body["runtime"]

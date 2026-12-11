@@ -19,6 +19,7 @@ to deterministic pattern extraction. Nothing here is allowed to raise.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -78,9 +79,18 @@ class LLMExtraction:
         return bool(self.lineage) or bool(self.metadata)
 
 
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_local_url(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
-    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".ts.net")
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local or ip in _TAILSCALE_CGNAT
+    except ValueError:
+        return False
 
 
 _last_llm_error: Optional[str] = None
@@ -151,6 +161,10 @@ def _provider_config() -> tuple[str, str, str]:
 
     if crs_key:
         api_key = crs_key
+    elif explicit_url and _is_local_url(base_url):
+        # Local/LAN/Tailscale servers rarely require auth — never forward
+        # cloud OPENAI_API_KEY / OPENROUTER_API_KEY credentials to them.
+        api_key = ""
     elif "openrouter.ai" in base_url.lower() and openrouter_key:
         api_key = openrouter_key
     else:
@@ -375,7 +389,8 @@ def _evidence_grounded(evidence: str, anchor: str) -> bool:
 def _parse_response(raw: str, query: str, results: List[Dict[str, Any]]) -> LLMExtraction:
     """Parse the model's JSON into lineage rows anchored to real URLs."""
     out = LLMExtraction()
-    text = raw.strip()
+    # Strip optional <think>...</think> reasoning blocks emitted by local models.
+    text = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
     # Tolerate markdown fences if the model added them despite instructions.
     fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.S)
     if fence:
