@@ -119,6 +119,57 @@ _SENTENCE_NEGATION_RE = re.compile(
 )
 
 
+# Clauses where the subject strain is the ANCESTOR/PARENT of other strains
+# rather than the child ("Chemdog 91 is the parent of OG Kush and Sour Diesel",
+# "used to breed OG Kush and Sour Diesel", "gave rise to OG Kush and Sour Diesel")
+# or where a clause lists human growers/breeders ("discovered by Joe Brand and Pbud").
+# Scoped to the governing clause so a later clause describing true parents survives.
+_DESCENDANT_OR_BREEDER_CLAUSE_RE = re.compile(
+    r"\b(?:"
+    r"(?:is|was|serves?\s+as)\s+(?:a\s+|an\s+|the\s+)?(?:(?:famous|legendary|key|primary|foundational|genetic|original|direct)\s+){0,2}"
+    r"(?:parent|mother|father|dam|sire|ancestor|progenitor|backbone|foundation)\s+(?:of|to|for|behind)\b"
+    r"|(?:gave\s+rise\s+to|spawned|sired|fathered|mothered|birthed)\b"
+    r"|used\s+to\s+(?:breed|create|produce|make|develop)\b"
+    r"|(?:offspring|progeny|descendants?|children)\s+(?:include|including|are|like|such\s+as)\b"
+    r"|(?:bred|crossed)\s+into\b"
+    r"|(?:bred|created|discovered|grown|found|selected|developed)\s+by\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Explicit upward-lineage verbs that genuinely name the subject's own parents;
+# if a clause contains BOTH ("bred by MrSoul from Jack Herer × Shiva Skunk"),
+# the upward cross itself is valid and should NOT be dropped by "bred by".
+_EXPLICIT_PARENT_CUE_RE = re.compile(
+    r"(?:[×xX]|\b(?:cross(?:ed)?\s+(?:of|between|with)|crossing|bred\s+from|descended\s+from|hybrid\s+(?:of|between)|comes?\s+from|combining|parents?\s*:|genetics\s*:|lineage\s*:))",
+    re.IGNORECASE,
+)
+
+
+def _is_inverted_or_person_clause(sentence: str, match_text: str) -> bool:
+    """True when the governing clause describes descendants of the subject or
+    attributes creation to human breeders without naming a cross of parents."""
+    if not _DESCENDANT_OR_BREEDER_CLAUSE_RE.search(sentence):
+        return False
+    # Allow "bred by Brothers Grimm by crossing Princess with P.94" — if the
+    # clause only hit "bred/created by" AND our match itself is an explicit
+    # cross (e.g. "A × B", "crossing A with B", "bred from A and B"), keep it.
+    if re.search(
+        r"\b(?:is|was|serves?\s+as)\s+(?:a\s+|an\s+|the\s+)?(?:(?:famous|legendary|key|primary|foundational|genetic|original|direct)\s+){0,2}"
+        r"(?:parent|mother|father|dam|sire|ancestor|progenitor|backbone|foundation)\s+(?:of|to|for|behind)\b"
+        r"|\b(?:gave\s+rise\s+to|spawned|sired|fathered|mothered|birthed)\b"
+        r"|\bused\s+to\s+(?:breed|create|produce|make|develop)\b"
+        r"|\b(?:offspring|progeny|descendants?|children)\s+(?:include|including|are|like|such\s+as)\b"
+        r"|\b(?:bred|crossed)\s+into\b",
+        sentence,
+        re.IGNORECASE,
+    ):
+        return True
+    # For "bred/discovered by <Person> and <Person>", only keep if the match
+    # itself carries an explicit cross cue rather than a bare "Parents:" or list.
+    return not _EXPLICIT_PARENT_CUE_RE.search(match_text)
+
+
 def _normalize_input_text(text: str) -> str:
     """Decode HTML entities and fold Unicode quotes/spaces that otherwise
     split cultivar names mid-token (e.g. 'Black\\u202fCherry\\u202fPie',
@@ -410,6 +461,8 @@ def extract_lineage(
         for m in pat.finditer(text):
             sentence = _sentence_around(text, m.start(), m.end())
             if _SENTENCE_NEGATION_RE.search(sentence):
+                continue
+            if _is_inverted_or_person_clause(sentence, m.group(0)):
                 continue
             groups = m.groups()
             extras: List[str] = []

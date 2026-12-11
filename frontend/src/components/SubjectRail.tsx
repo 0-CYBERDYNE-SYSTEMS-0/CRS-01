@@ -29,6 +29,7 @@ export default function SubjectRail({
   onReview,
   onDeepen,
   onSelect,
+  onExploreStrain,
   onOpenPending,
   onDataChanged,
 }: {
@@ -42,6 +43,7 @@ export default function SubjectRail({
   onReview: () => void;
   onDeepen: () => void;
   onSelect: (id: string) => void;
+  onExploreStrain?: (name: string) => void;
   onOpenPending?: (childSlug: string) => void;
   onDataChanged?: () => void;
 }) {
@@ -252,19 +254,22 @@ export default function SubjectRail({
               )}
             </div>
             <p className="mb-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-              Observed on the web, held out of the graph until approved or aliased:
+              Cited on the web, not researched yet — click any name to research it live, or review in queue:
             </p>
             <div className="flex flex-wrap gap-1.5">
               {pendingForStrain.slice(0, 6).map((p) => (
-                <span
+                <button
                   key={p.parentSlug}
-                  className="rounded-full border border-[var(--border)] bg-[var(--bg-deep)] px-2 py-0.5 text-[10px] text-[var(--text-primary)]"
+                  type="button"
+                  onClick={() => onExploreStrain?.(p.parentName)}
+                  title={`Research ${p.parentName} live on the open web`}
+                  className="cursor-pointer rounded-full border border-[var(--border)] bg-[var(--bg-deep)] px-2.5 py-1 text-[10px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                 >
                   {p.parentName}
                   <span className="ml-1 text-[9px] text-[var(--text-faint)]">
-                    ({p.observationCount})
+                    ({p.observationCount}) ↗
                   </span>
-                </span>
+                </button>
               ))}
               {pendingForStrain.length > 6 && (
                 <span className="self-center text-[10px] text-[var(--text-faint)]">
@@ -291,7 +296,7 @@ export default function SubjectRail({
       </div>
 
       <div className="border-t border-[var(--border)] px-5 py-3 text-[9px] uppercase tracking-[0.12em] text-[var(--text-faint)]">
-        Phase 2 prototype · public-source only
+        CRS-01 · open-web lineage evidence
       </div>
     </div>
   );

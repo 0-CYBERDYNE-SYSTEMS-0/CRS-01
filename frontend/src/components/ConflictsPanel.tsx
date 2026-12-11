@@ -184,9 +184,9 @@ function ConflictCard({
         </div>
       </div>
 
-      {/* The sides — two tuples sit side by side, more stack */}
+      {/* The sides — two tuples sit side by side on sm+, stack cleanly on phones */}
       {sideBySide ? (
-        <div className="relative grid grid-cols-2 gap-2">
+        <div className="relative grid grid-cols-1 gap-2 sm:grid-cols-2">
           {conflict.tuples.map((t, ti) => (
             <TupleCell
               key={t.parents.join("|")}

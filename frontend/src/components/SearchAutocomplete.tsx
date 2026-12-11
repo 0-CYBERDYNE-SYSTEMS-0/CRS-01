@@ -34,6 +34,7 @@ export default function SearchAutocomplete({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastQueryRef = useRef<string>("");
+  const reqSeqRef = useRef<number>(0);
 
   const fold = (s: string) =>
     s.trim().toLowerCase().replace(/[-_'’\s]+/g, " ");
@@ -45,22 +46,31 @@ export default function SearchAutocomplete({
     );
   });
 
-  // ── Debounced search whenever the input changes ─────────────────────
+  // ── Debounced search whenever the input changes while dropdown is open ─
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
     const q = value.trim();
-    if (q.length === 0) {
-      setMatches([]);
-      setActiveIndex(-1);
+    if (!open || q.length === 0) {
+      if (q.length === 0) {
+        setMatches([]);
+        setActiveIndex(-1);
+        lastQueryRef.current = "";
+      }
       setLoading(false);
       return;
     }
+    if (q === lastQueryRef.current) return;
+    // Clear stale results from the previous query immediately so old strain
+    // matches never flash above the new "Research ..." row during debounce.
+    setMatches([]);
+    setActiveIndex(-1);
+    setLoading(true);
+    const seq = ++reqSeqRef.current;
     debounceRef.current = setTimeout(() => {
-      if (q === lastQueryRef.current) return;
-      lastQueryRef.current = q;
-      setLoading(true);
       searchStrains(q, 6)
         .then((r) => {
+          if (seq !== reqSeqRef.current) return;
+          lastQueryRef.current = q;
           setMatches(r.matches);
           const qf = fold(q);
           const exactIdx = r.matches.findIndex(
@@ -72,15 +82,18 @@ export default function SearchAutocomplete({
           setActiveIndex(exactIdx >= 0 ? exactIdx : -1);
         })
         .catch(() => {
+          if (seq !== reqSeqRef.current) return;
           setMatches([]);
           setActiveIndex(-1);
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (seq === reqSeqRef.current) setLoading(false);
+        });
     }, DEBOUNCE_MS);
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [value]);
+  }, [value, open]);
 
   // ── Close dropdown when the input loses focus ───────────────────────
   useEffect(() => {
@@ -155,7 +168,7 @@ export default function SearchAutocomplete({
           }}
           aria-label="Clear search"
           title="Clear search"
-          className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded px-1 py-0.5 text-sm leading-none text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-base leading-none text-[var(--text-muted)] hover:text-[var(--text-primary)]"
         >
           ×
         </button>
@@ -165,7 +178,7 @@ export default function SearchAutocomplete({
         <div
           id="search-autocomplete-listbox"
           role="listbox"
-          className="absolute right-0 top-full z-50 mt-1 max-h-[320px] w-[min(280px,calc(100vw-1.5rem))] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-2xl"
+          className="absolute right-0 top-full z-50 mt-1 max-h-[320px] w-[min(340px,calc(100vw-1.5rem))] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-2xl"
         >
           {loading && matches.length === 0 && (
             <div className="px-3 py-2 text-xs text-[var(--text-muted)]">
@@ -221,14 +234,14 @@ export default function SearchAutocomplete({
                 onSubmit(value.trim());
                 setOpen(false);
               }}
-              className="flex w-full cursor-pointer items-center justify-between border-t border-[var(--border)] px-3 py-2 text-left text-xs first:border-t-0 hover:bg-[var(--bg-deep)]"
+              className="flex w-full cursor-pointer items-center justify-between gap-2 border-t border-[var(--border)] px-3 py-2.5 text-left text-xs first:border-t-0 hover:bg-[var(--bg-deep)]"
             >
-              <span className="truncate text-[var(--text-muted)]">
+              <span className="leading-snug text-[var(--text-muted)]">
                 Research{" "}
                 <span className="text-[var(--text-primary)]">{`"${value.trim()}"`}</span>{" "}
                 on the open web
               </span>
-              <span className="ml-2 shrink-0 text-[10px] uppercase tracking-[0.08em] text-[var(--accent)]">
+              <span className="shrink-0 text-[10px] uppercase tracking-[0.08em] text-[var(--accent)]">
                 Search →
               </span>
             </button>

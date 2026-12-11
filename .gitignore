@@ -42,12 +42,11 @@ videos/
 /to-*.html
 /crs01-*.html
 
-# KB runtime artifacts — the .db and ingest ledger are tracked on purpose;
-# raw fetch payloads, snapshot archives, and the disposable provider cache
-# are local-only
-backend/data/raw/
-backend/data/snapshots/
-backend/data/provider_cache.db
+# KB runtime artifacts — live research mutates the SQLite KB, append-only
+# ledger, raw dumps, snapshots, and disposable provider cache; keep them
+# local-only so user research never dirties git.
+backend/data/*
+!backend/data/.gitkeep
 *.db-wal
 *.db-shm
 *.db-journal

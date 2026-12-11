@@ -146,3 +146,50 @@ def test_stats_endpoint_exposes_runtime_diagnostics(client):
     assert "searxng_engines" in rt
     assert "llm" in rt
     assert set(rt["llm"]) >= {"configured", "model", "host", "status", "last_error"}
+
+
+def test_extractor_blocks_descendant_inversion_and_keeps_true_parents():
+    from src.ingestion.research.extractor import extract_lineage
+
+    # Reproduces the Chemdog 91 inversion: Chemdog 91 is the ANCESTOR of
+    # OG Kush and Sour Diesel — must NOT extract OG Kush × Sour Diesel as parents.
+    inverted_result = {
+        "title": "Chemdog 91 Strain History",
+        "url": "https://example.com/chemdog-91",
+        "snippet": (
+            "Chemdog 91 is the legendary parent of OG Kush and Sour Diesel. "
+            "It was used to breed Sour Diesel × Super Skunk and gave rise to "
+            "OG Kush × Bubba Kush hybrids worldwide."
+        ),
+        "source": "searxng",
+    }
+    assert extract_lineage("Chemdog 91", inverted_result) == []
+
+    # A clause mentioning a breeder ("bred by Brothers Grimm") alongside an
+    # explicit parent cross ("crossing Princess with P.94") MUST still extract!
+    valid_with_breeder = {
+        "title": "Cinderella 99 Lineage",
+        "url": "https://example.com/c99",
+        "snippet": (
+            "Cinderella 99 was bred by Brothers Grimm by crossing Princess with P.94."
+        ),
+        "source": "searxng",
+    }
+    claims = extract_lineage("Cinderella 99", valid_with_breeder)
+    assert len(claims) == 1
+    assert {claims[0].parent_a, claims[0].parent_b} == {"Princess", "P.94"}
+
+    # Clause-level scoping: a descendant sentence followed by a real parent
+    # sentence keeps ONLY the real parents.
+    mixed = {
+        "title": "GMO Genetics",
+        "url": "https://example.com/gmo",
+        "snippet": (
+            "GMO gave rise to Donny Burger × Han Solo Burger crosses. "
+            "GMO itself is a cross of Chem D and Girl Scout Cookies."
+        ),
+        "source": "searxng",
+    }
+    claims2 = extract_lineage("GMO", mixed)
+    assert len(claims2) == 1
+    assert {claims2[0].parent_a, claims2[0].parent_b} == {"Chem D", "Girl Scout Cookies"}

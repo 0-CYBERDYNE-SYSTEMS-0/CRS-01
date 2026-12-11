@@ -441,6 +441,18 @@ function PendingParentCard({
 
       {/* Actions */}
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        {onNavigateStrain && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onNavigateStrain(entry.parentName)}
+            title={`Research ${entry.parentName} live on the open web`}
+            className="cursor-pointer rounded-md border px-2.5 py-1 text-[9.5px] font-semibold uppercase tracking-[0.1em] transition-colors hover:opacity-90 disabled:opacity-50"
+            style={{ borderColor: `${COMMUNITY}88`, color: COMMUNITY, background: `${COMMUNITY}14` }}
+          >
+            Research live ↗
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

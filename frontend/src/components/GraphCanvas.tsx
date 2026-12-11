@@ -84,9 +84,9 @@ export interface WheelBounds {
 }
 
 function nodeBox(n: NeighborhoodNode): { w: number; h: number } {
-  if (n.type === "Claim") return { w: 132, h: 50 };
-  if (n.type === "Person") return { w: 100, h: 36 };
-  return { w: 112, h: 36 };
+  if (n.type === "Claim") return { w: 136, h: 52 };
+  if (n.type === "Person") return { w: 106, h: 40 };
+  return { w: 118, h: 40 };
 }
 
 // ── Disputed-node predicate (hidden by default per AGENTS.md) ───────
@@ -323,8 +323,8 @@ function computeWheelBounds(
     maxY = Math.max(maxY, p.y + b.h / 2);
   }
 
-  const PAD_X = 24;
-  const PAD_Y = 22;
+  const PAD_X = 16;
+  const PAD_Y = 16;
   return {
     x: minX - PAD_X,
     y: minY - PAD_Y,
@@ -364,12 +364,16 @@ export function computeWheelData(
     items.forEach((n, i) => {
       const angle = a0 + (a1 - a0) * (items.length <= 1 ? 0.5 : (i + 0.5) / items.length);
       const conf = n.data.confidence ?? 0.5;
+      const rel = String((n.data.relation as string) || "");
+      // Multi-hop ancestors/descendants sit slightly farther outward so direct
+      // parent → grandparent edges flow naturally away from the subject.
+      const hopOffset = rel === "ancestor" || rel === "descendant" ? 26 : 0;
       // Three staggered radius lanes break the "same ring" pile-up before
       // relaxation runs; ±16 keeps radial ≈ confidence legible.
       const lane = ((i % 3) - 1) * 16;
       const dist = Math.max(
         WHEEL_R_MIN - 8,
-        Math.min(WHEEL_R_MAX + 12, confidenceToRadius(conf) + lane)
+        Math.min(WHEEL_R_MAX + 34, confidenceToRadius(conf) + lane + hopOffset)
       );
       placements.set(n.id, {
         x: WHEEL_CX + Math.cos(angle) * dist,
@@ -559,24 +563,103 @@ function PolarWheel({
         );
       })}
 
-      {/* ── Layer 2: spokes (emphasized for hovered/selected) ─── */}
-      {Array.from(placements.entries()).map(([id, p]) => {
-        const node = response.nodes.find((n) => n.id === id);
-        if (!node) return null;
-        const edges = response.edges.filter((e) => e.source === id || e.target === id);
-        const cls = edgeAgreementColor(edges[0]?.data);
-        const isHot = hoveredId === id || neighbors.has(id);
-        return (
-          <line
-            key={`spoke-${id}`}
-            x1={WHEEL_CX} y1={WHEEL_CY} x2={p.x} y2={p.y}
-            stroke={cls}
-            strokeWidth={isHot ? 2.2 : 1.4}
-            strokeOpacity={activeDim && !isHot ? 0.15 : 0.9}
-            strokeLinecap="round"
-          />
-        );
-      })}
+      {/* ── Layer 2: true topology edges (direct spokes + multi-hop arcs) ─── */}
+      {(() => {
+        const centerId = response.center_node_id;
+        const coordOf = (id: string): { x: number; y: number } | null =>
+          id === centerId ? { x: WHEEL_CX, y: WHEEL_CY } : placements.get(id) ?? null;
+
+        // Render every real edge whose endpoints are both placed, preferring
+        // CHILD_OF over ABOUT_STRAIN when two nodes share multiple edges.
+        const byPair = new Map<string, NeighborhoodResponse["edges"][number]>();
+        for (const e of response.edges) {
+          if (!coordOf(e.source) || !coordOf(e.target) || e.source === e.target) continue;
+          const pairKey = [e.source, e.target].sort().join("↔");
+          const existing = byPair.get(pairKey);
+          if (!existing || (existing.type === "ABOUT_STRAIN" && e.type !== "ABOUT_STRAIN")) {
+            byPair.set(pairKey, e);
+          }
+        }
+
+        const connectedIds = new Set<string>([centerId]);
+        const renderedEdges = Array.from(byPair.entries()).map(([pairKey, e]) => {
+          const a = coordOf(e.source)!;
+          const b = coordOf(e.target)!;
+          connectedIds.add(e.source);
+          connectedIds.add(e.target);
+          const cls = edgeAgreementColor(e.data);
+          const touchesCenter = e.source === centerId || e.target === centerId;
+          const isHot =
+            hoveredId === e.source ||
+            hoveredId === e.target ||
+            selectedId === e.source ||
+            selectedId === e.target ||
+            (touchesCenter && (neighbors.has(e.source) && neighbors.has(e.target)));
+
+          if (touchesCenter) {
+            return (
+              <line
+                key={`edge-${pairKey}`}
+                x1={a.x}
+                y1={a.y}
+                x2={b.x}
+                y2={b.y}
+                stroke={cls}
+                strokeWidth={isHot ? 2.2 : 1.4}
+                strokeOpacity={activeDim && !isHot ? 0.15 : 0.9}
+                strokeLinecap="round"
+              />
+            );
+          }
+
+          // Multi-hop edge between two satellite nodes (e.g. Zkittlez → Grape Ape):
+          // bow gently outward from wheel center with a dashed stroke so breeders
+          // see true parent-of-parent ancestry rather than false direct spokes.
+          const mx = (a.x + b.x) / 2;
+          const my = (a.y + b.y) / 2;
+          const vx = mx - WHEEL_CX;
+          const vy = my - WHEEL_CY;
+          const vlen = Math.hypot(vx, vy) || 1;
+          const cx = mx + (vx / vlen) * 18;
+          const cy = my + (vy / vlen) * 18;
+          return (
+            <path
+              key={`edge-${pairKey}`}
+              d={`M ${a.x} ${a.y} Q ${cx} ${cy} ${b.x} ${b.y}`}
+              fill="none"
+              stroke={cls}
+              strokeWidth={isHot ? 2.1 : 1.35}
+              strokeOpacity={activeDim && !isHot ? 0.12 : 0.85}
+              strokeDasharray="4 3"
+              strokeLinecap="round"
+            />
+          );
+        });
+
+        // Subtle fallback guide line only for placed nodes whose bridge node
+        // was filtered out (e.g. hidden disputed intermediate).
+        const fallbacks = Array.from(placements.entries())
+          .filter(([id]) => !connectedIds.has(id))
+          .map(([id, p]) => {
+            const isHot = hoveredId === id || selectedId === id;
+            return (
+              <line
+                key={`fallback-${id}`}
+                x1={WHEEL_CX}
+                y1={WHEEL_CY}
+                x2={p.x}
+                y2={p.y}
+                stroke={TIER_ANECDOTAL}
+                strokeWidth={isHot ? 1.6 : 1}
+                strokeOpacity={activeDim && !isHot ? 0.1 : 0.3}
+                strokeDasharray="2 4"
+                strokeLinecap="round"
+              />
+            );
+          });
+
+        return [...renderedEdges, ...fallbacks];
+      })()}
 
       {/* ── Layer 3: nodes ─────────────────────────────────────── */}
       {Array.from(placements.entries()).map(([id, p]) => {
@@ -604,18 +687,18 @@ function PolarWheel({
             onClick={(e) => { e.stopPropagation(); onSelect(selectedId === id ? null : id); }}
           >
             <rect width={w} height={h} rx={isPerson ? 18 : 8} fill={BG_SURFACE} stroke={color} strokeWidth={isHot ? 1.8 : 1.2} />
-            <text x={w / 2} y={13} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.12em" fill={TEXT_MUTED} fontWeight={500}>
+            <text x={w / 2} y={14} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={8} letterSpacing="0.11em" fill={TEXT_MUTED} fontWeight={500}>
               {isClaim ? `CLAIM · ${pct}%` : isPerson ? String(node.data.platform ?? "PERSON").toUpperCase() : lineageRoleLabel(response, id)}
             </text>
             {isClaim ? (
               <foreignObject x={6} y={18} width={w - 12} height={h - 22}>
-                <div style={{ fontFamily: "var(--font-eb-garamond), 'EB Garamond', serif", fontSize: 10.5, lineHeight: 1.2, color: TEXT_PRIMARY, textAlign: "center", fontStyle: "italic" }}>
+                <div style={{ fontFamily: "var(--font-eb-garamond), 'EB Garamond', serif", fontSize: 11, lineHeight: 1.2, color: TEXT_PRIMARY, textAlign: "center", fontStyle: "italic" }}>
                   {label.length > 32 ? label.slice(0, 30) + "…" : label}
                 </div>
               </foreignObject>
             ) : (
-              <text x={w / 2} y={h - 8} textAnchor="middle" fontFamily="var(--font-eb-garamond), 'EB Garamond', serif" fontSize={13} fontStyle="italic" fill={TEXT_PRIMARY}>
-                {isPerson ? "@" + label : label}
+              <text x={w / 2} y={h - 9} textAnchor="middle" fontFamily="var(--font-eb-garamond), 'EB Garamond', serif" fontSize={14} fontStyle="italic" fill={TEXT_PRIMARY}>
+                {isPerson ? "@" + label : label.length > 18 ? label.slice(0, 17) + "…" : label}
               </text>
             )}
           </g>
@@ -623,35 +706,67 @@ function PolarWheel({
       })}
 
       {/* ── Center node (always above spokes) ─────────────────── */}
-      <g
-        transform={`translate(${WHEEL_CX - 64}, ${WHEEL_CY - 46})`}
-        style={{ cursor: "pointer" }}
-        onMouseEnter={() => onHover(response.center_node_id)}
-        onMouseLeave={() => onHover(null)}
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(selectedId === response.center_node_id ? null : response.center_node_id);
-        }}
-      >
-        <circle cx={64} cy={46} r={46} fill={BG_SURFACE} stroke={centerColor} strokeWidth={1.5} />
-        <circle cx={64} cy={46} r={46} fill={`${centerColor}20`} pointerEvents="none" />
-        <text x={64} y={26} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.14em" fill={centerColor} fontWeight={500}>
-          SUBJECT
-        </text>
-        <text x={64} y={45} textAnchor="middle" fontFamily="var(--font-eb-garamond), 'EB Garamond', serif" fontSize={15} fontStyle="italic" fill={TEXT_PRIMARY}>
-          {centerLabel}
-        </text>
-        <text x={64} y={58} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.04em" fill={TEXT_MUTED}>
-          {hasLineage
-            ? `${TRUST_TIER_META[centerTier]?.badge ?? getTrustTierLabel(centerTier)} · ${Math.round(centerConf * 100)}%`
-            : "NO LINEAGE YET"}
-        </text>
-        {centerOrigin && (
-          <text x={64} y={69} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={6.5} letterSpacing="0.1em" fill={ACCENT}>
-            {centerOrigin.toUpperCase()}
-          </text>
-        )}
-      </g>
+      {(() => {
+        const words = centerLabel.trim().split(/\s+/);
+        let lines: string[] = [centerLabel];
+        if (centerLabel.length > 13 && words.length > 1) {
+          let bestIdx = 1;
+          let bestDiff = Infinity;
+          for (let i = 1; i < words.length; i++) {
+            const a = words.slice(0, i).join(" ");
+            const b = words.slice(i).join(" ");
+            const diff = Math.abs(a.length - b.length);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              bestIdx = i;
+            }
+          }
+          lines = [words.slice(0, bestIdx).join(" "), words.slice(bestIdx).join(" ")];
+        }
+        const twoLines = lines.length > 1;
+        const maxLineLen = Math.max(...lines.map((l) => l.length));
+        const titleSize = twoLines
+          ? maxLineLen > 12 ? 11.5 : 12.8
+          : maxLineLen > 12 ? 12.5 : 15;
+        return (
+          <g
+            transform={`translate(${WHEEL_CX - 64}, ${WHEEL_CY - 48})`}
+            style={{ cursor: "pointer" }}
+            onMouseEnter={() => onHover(response.center_node_id)}
+            onMouseLeave={() => onHover(null)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelect(selectedId === response.center_node_id ? null : response.center_node_id);
+            }}
+          >
+            <circle cx={64} cy={48} r={48} fill={BG_SURFACE} stroke={centerColor} strokeWidth={1.5} />
+            <circle cx={64} cy={48} r={48} fill={`${centerColor}20`} pointerEvents="none" />
+            <text x={64} y={twoLines ? 20 : 26} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.14em" fill={centerColor} fontWeight={500}>
+              SUBJECT
+            </text>
+            {twoLines ? (
+              <text x={64} y={37} textAnchor="middle" fontFamily="var(--font-eb-garamond), 'EB Garamond', serif" fontSize={titleSize} fontStyle="italic" fill={TEXT_PRIMARY}>
+                <tspan x={64} dy={0}>{lines[0]}</tspan>
+                <tspan x={64} dy={14}>{lines[1]}</tspan>
+              </text>
+            ) : (
+              <text x={64} y={46} textAnchor="middle" fontFamily="var(--font-eb-garamond), 'EB Garamond', serif" fontSize={titleSize} fontStyle="italic" fill={TEXT_PRIMARY}>
+                {centerLabel}
+              </text>
+            )}
+            <text x={64} y={twoLines ? 66 : 61} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={7.5} letterSpacing="0.04em" fill={TEXT_MUTED}>
+              {hasLineage
+                ? `${TRUST_TIER_META[centerTier]?.badge ?? getTrustTierLabel(centerTier)} · ${Math.round(centerConf * 100)}%`
+                : "NO LINEAGE YET"}
+            </text>
+            {centerOrigin && (
+              <text x={64} y={twoLines ? 78 : 73} textAnchor="middle" fontFamily="Inter, sans-serif" fontSize={6.5} letterSpacing="0.1em" fill={ACCENT}>
+                {centerOrigin.toUpperCase()}
+              </text>
+            )}
+          </g>
+        );
+      })()}
 
       {/* ── Layer 5: hover popover — always top-most ─────────── */}
       {hoveredId && hoveredNode && hoveredPlacement && selectedId !== hoveredId && (
@@ -984,7 +1099,7 @@ export default function GraphCanvas({
               aria-label={b.label}
               disabled={b.disabled}
               onClick={b.action}
-              className="flex h-[30px] w-[30px] cursor-pointer items-center justify-center rounded-lg border text-[14px] leading-none transition-colors disabled:cursor-default disabled:opacity-35"
+              className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border text-[15px] leading-none transition-colors disabled:cursor-default disabled:opacity-35"
               style={{
                 borderColor: BORDER,
                 color: TEXT_MUTED,
@@ -1046,7 +1161,7 @@ export default function GraphCanvas({
             radial = confidence
           </span>
           <span style={{ fontVariantNumeric: "tabular-nums" }}>
-            depth {response.depth} · {response.stats.node_count} nodes
+            depth {response.depth} · {response.stats.node_count} {response.stats.node_count === 1 ? "node" : "nodes"}
           </span>
         </span>
       </div>

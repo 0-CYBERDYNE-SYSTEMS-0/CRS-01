@@ -674,12 +674,14 @@ export default function ReportView({
   response,
   pendingForStrain = [],
   onBack,
+  onExploreStrain,
   onOpenPending,
   onDataChanged,
 }: {
   response: NeighborhoodResponse;
   pendingForStrain?: PendingParentEntry[];
   onBack: () => void;
+  onExploreStrain?: (name: string) => void;
   onOpenPending?: (childSlug: string) => void;
   onDataChanged?: () => void;
 }) {
@@ -1435,18 +1437,22 @@ export default function ReportView({
                 )}
               </div>
               <p className="mt-2 text-[13px] italic" style={{ color: INK_MUTED, fontFamily: SERIF }}>
-                Public sources cited these parent names for {name}, but the KB has never seen them as standalone cultivars yet. Approve real parents or alias spelling variants in the queue.
+                Public sources cited these parent names for {name}, but the KB has not researched them yet. Click any name to research it live on the open web (which automatically links it), or curate it in the queue.
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
                 {pendingForStrain.map((p) => (
-                  <span
+                  <button
                     key={p.parentSlug}
-                    className="rounded-full border px-2.5 py-1 text-[11px]"
+                    type="button"
+                    onClick={() => onExploreStrain?.(p.parentName)}
+                    title={`Research ${p.parentName} live on the open web`}
+                    className="cursor-pointer rounded-full border px-3 py-1 text-[11px] transition-colors hover:border-[var(--accent)]"
                     style={{ borderColor: PAPER_EDGE, background: PAPER, color: INK, fontFamily: SANS }}
                   >
                     {p.parentName}{" "}
-                    <span style={{ color: INK_FAINT }}>({p.observationCount} obs)</span>
-                  </span>
+                    <span style={{ color: INK_FAINT }}>({p.observationCount} obs)</span>{" "}
+                    <span style={{ color: ACCENT }}>↗</span>
+                  </button>
                 ))}
               </div>
             </section>

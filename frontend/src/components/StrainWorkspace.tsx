@@ -651,6 +651,7 @@ function WorkspaceInner() {
       onReview={() => setPanelOpen(true)}
       onDeepen={handleResearchClick}
       onSelect={handleSelectNode}
+      onExploreStrain={(strainName) => handleNavigateStrain(strainName, strainName)}
       onOpenPending={openPendingQueue}
       onDataChanged={refreshKb}
     />
@@ -916,6 +917,15 @@ function WorkspaceInner() {
         )}
       </div>
     </div>
+    {suggestions && suggestions.length > 0 && (
+      <div className="flex shrink-0 items-center overflow-x-auto border-b border-[var(--border)] bg-[var(--bg-deep)]/40 px-3 py-1.5 lg:hidden">
+        <SuggestionChips
+          suggestions={suggestions}
+          onSelect={handleSuggestion}
+          activeSlug={neighborhood?.slug ?? activeStrain}
+        />
+      </div>
+    )}
 
     {/* ── Workspace ────────────────────────────────────────── */}
     <main className="min-h-0 flex-1 overflow-hidden">
@@ -1008,6 +1018,10 @@ function WorkspaceInner() {
             response={neighborhood}
             pendingForStrain={pendingForActiveStrain}
             onBack={() => setView("graph")}
+            onExploreStrain={(strainName) => {
+              setView("graph");
+              handleNavigateStrain(strainName, strainName);
+            }}
             onOpenPending={openPendingQueue}
             onDataChanged={refreshKb}
           />
@@ -1040,9 +1054,10 @@ function WorkspaceInner() {
       initialChildFilter={pendingChildFilter}
       onClose={() => setPendingDrawerOpen(false)}
       onResolved={refreshKb}
-      onNavigateStrain={(slug) => {
+      onNavigateStrain={(strainTarget) => {
         setPendingDrawerOpen(false);
-        handleNavigateStrain(slug);
+        setView("graph");
+        handleNavigateStrain(strainTarget, strainTarget);
       }}
     />
     </div>
