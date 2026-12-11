@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -71,12 +72,63 @@ def _is_local_url(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".ts.net")
 
 
+_last_llm_error: Optional[str] = None
+_last_llm_error_at: Optional[int] = None
+_last_llm_ok_at: Optional[int] = None
+
+
+def _record_llm_error(message: str) -> None:
+    global _last_llm_error, _last_llm_error_at
+    _last_llm_error = message[:220]
+    _last_llm_error_at = int(time.time())
+
+
+def _record_llm_ok() -> None:
+    global _last_llm_error, _last_llm_error_at, _last_llm_ok_at
+    _last_llm_error = None
+    _last_llm_error_at = None
+    _last_llm_ok_at = int(time.time())
+
+
+def last_llm_error() -> Optional[str]:
+    """Return the most recent LLM extractor failure message, if any."""
+    return _last_llm_error
+
+
+def _reset_llm_status_for_tests() -> None:
+    global _last_llm_error, _last_llm_error_at, _last_llm_ok_at
+    _last_llm_error = None
+    _last_llm_error_at = None
+    _last_llm_ok_at = None
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    """Pull a concise, secret-free error message from an OpenAI/OpenRouter error body."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                msg = err.get("message") or err.get("code")
+                if msg:
+                    return str(msg).strip()[:180]
+            elif isinstance(err, str) and err.strip():
+                return err.strip()[:180]
+            for key in ("message", "detail"):
+                val = payload.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:180]
+    except Exception:
+        pass
+    text = (resp.text or "").strip().replace("\n", " ")
+    return text[:140] if text else (resp.reason_phrase or "request failed")
+
+
 def _provider_config() -> tuple[str, str, str]:
     """Return ``(base_url, api_key, model)`` for the OpenAI-compatible endpoint."""
     crs_key = os.environ.get("CRS_LLM_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    api_key = crs_key or openai_key or openrouter_key
 
     explicit_url = os.environ.get("CRS_LLM_BASE_URL", "").strip().rstrip("/")
     if explicit_url:
@@ -86,8 +138,37 @@ def _provider_config() -> tuple[str, str, str]:
     else:
         base_url = "https://api.openai.com/v1"
 
+    if crs_key:
+        api_key = crs_key
+    elif "openrouter.ai" in base_url.lower() and openrouter_key:
+        api_key = openrouter_key
+    else:
+        api_key = openai_key or openrouter_key
+
     model = os.environ.get("CRS_LLM_MODEL", "").strip() or "gpt-4o-mini"
     return (base_url, api_key, model)
+
+
+def llm_status() -> Dict[str, Any]:
+    """Safe, secret-free runtime diagnostics for System Status & health UI."""
+    configured = llm_configured()
+    base_url, _, model = _provider_config()
+    host = (urlparse(base_url).hostname or "") if configured else None
+    if not configured:
+        state = "unconfigured"
+    elif _last_llm_error:
+        state = "error"
+    else:
+        state = "ok"
+    return {
+        "configured": configured,
+        "model": model if configured else None,
+        "host": host,
+        "status": state,
+        "last_error": _last_llm_error,
+        "last_error_at": _last_llm_error_at,
+        "last_ok_at": _last_llm_ok_at,
+    }
 
 
 def llm_configured() -> bool:
@@ -424,18 +505,26 @@ def extract_with_llm(
                 json=request_body,
             )
             if resp.status_code != 200:
-                logger.warning("LLM extractor HTTP %s for %r", resp.status_code, query)
+                detail = _extract_http_error_detail(resp)
+                msg = f"HTTP {resp.status_code}: {detail}"
+                _record_llm_error(msg)
+                logger.warning("LLM extractor %s for %r", msg, query)
                 return None
             data = resp.json()
     except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        _record_llm_error(msg)
         logger.warning("LLM extractor error for %r: %s", query, e)
         return None
 
     try:
         content = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
+        _record_llm_error("Unexpected response payload from LLM provider")
         logger.warning("LLM extractor: unexpected payload shape for %r", query)
         return None
+
+    _record_llm_ok()
 
     out = _parse_response(content, query, results)
     out.model = _model()

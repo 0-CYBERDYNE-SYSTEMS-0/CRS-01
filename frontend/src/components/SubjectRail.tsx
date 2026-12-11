@@ -142,9 +142,9 @@ export default function SubjectRail({
 
         {/* Meta grid */}
         <div className="mb-4 grid grid-cols-3 gap-2">
-          <RailStat label="Nodes" value={String(response.stats.node_count)} />
+          <RailStat label={response.stats.node_count === 1 ? "Node" : "Nodes"} value={String(response.stats.node_count)} />
           <RailStat label="Depth" value={String(response.depth)} />
-          <RailStat label="Domains" value={String(domainCount)} />
+          <RailStat label={domainCount === 1 ? "Domain" : "Domains"} value={String(domainCount)} />
         </div>
 
         {/* Actions */}
@@ -194,7 +194,9 @@ export default function SubjectRail({
             </span>
           ) : (
             <span className="text-[11.5px] text-[var(--text-faint)]">
-              No web research runs yet for this strain.
+              {origin.toLowerCase() === "researched" || center?.data.last_researched
+                ? "Researched — no structured lineage claims extracted yet."
+                : "No web research runs yet for this strain."}
             </span>
           )}
         </div>

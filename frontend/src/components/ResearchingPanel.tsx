@@ -15,6 +15,7 @@ interface ResearchingPanelProps {
   sourcesVisited?: ResearchSource[];
   loading: boolean;
   error: string | null;
+  llmError?: string | null;
   provider?: string;
   fromLedger?: boolean;
   stages?: StageInfo[];
@@ -47,6 +48,7 @@ export default function ResearchingPanel({
   sourcesVisited = [],
   loading,
   error,
+  llmError,
   provider,
   fromLedger,
   stages,
@@ -149,6 +151,15 @@ export default function ResearchingPanel({
             >
               Retry
             </button>
+          </div>
+        )}
+
+        {llmError && !loading && !error && (
+          <div className="mb-3 rounded-lg border border-[var(--accent)]/50 bg-[var(--accent)]/10 px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--text-primary)]">
+            <div className="mb-0.5 text-[9.5px] font-semibold uppercase tracking-[0.12em] text-[var(--accent)]">
+              LLM extractor degraded · pattern fallback active
+            </div>
+            <div className="text-[var(--text-muted)]">{llmError}</div>
           </div>
         )}
 

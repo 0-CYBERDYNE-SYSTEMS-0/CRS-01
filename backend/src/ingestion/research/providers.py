@@ -203,10 +203,14 @@ class SearXNGProvider:
         params: Dict[str, Any] = {
             "q": query,
             "format": "json",
-            "categories": "general",
         }
         if self.engines:
+            # Sending categories="general" alongside engines causes SearXNG to
+            # widen the search to every general engine (e.g. Bing/Brave), whose
+            # non-cannabis spam crowds out targeted engines like google cse.
             params["engines"] = self.engines
+        else:
+            params["categories"] = "general"
         try:
             with httpx.Client(
                 timeout=self.timeout, headers=self._headers()

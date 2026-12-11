@@ -250,6 +250,24 @@ export interface ResolveParentResponse {
   aliases: string[];
 }
 
+export interface LlmRuntimeStatus {
+  configured: boolean;
+  model: string | null;
+  host: string | null;
+  status: "ok" | "error" | "unconfigured";
+  lastError: string | null;
+  lastErrorAt: number | null;
+  lastOkAt: number | null;
+}
+
+export interface RuntimeDiagnostics {
+  providers: string[];
+  searxngConfigured: boolean;
+  searxngEngines: string;
+  waybackAutolookup: boolean;
+  llm: LlmRuntimeStatus;
+}
+
 export interface GraphStatsResponse {
   totalNodes: number;
   totalEdges: number;
@@ -259,6 +277,21 @@ export interface GraphStatsResponse {
   pendingParentObservations: number;
   nodeTypes: Record<string, number>;
   trustDistribution: Record<string, number>;
+  llmSpend?: {
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  };
+  providerCache?: {
+    hits: number;
+    misses: number;
+    stores: number;
+    entries: number;
+    hitRate: number | null;
+    ttlSeconds: number;
+  };
+  runtime?: RuntimeDiagnostics;
 }
 
 /** One source backing one asserted parent-set. */

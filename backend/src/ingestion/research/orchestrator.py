@@ -42,7 +42,7 @@ from .extractor import (
     extract_lineage,
     consensus as consensus_for,
 )
-from .llm_extractor import extract_with_llm, llm_configured
+from .llm_extractor import extract_with_llm, last_llm_error, llm_configured
 from .names import (
     _looks_like_cannabis,
     canonical_strain_name,
@@ -93,6 +93,9 @@ class ResearchRun:
     stages: List[Dict[str, Any]] = field(default_factory=list)
     raw_dir: Optional[str] = None
     error: Optional[str] = None
+    # Non-fatal LLM extraction error (e.g. HTTP 403 key cap) so callers/UI can
+    # surface degraded regex-only fallback honestly instead of hiding it.
+    llm_error: Optional[str] = None
     # Accumulated LLM spend for the whole run (all recursion steps): token
     # counts from every provider usage block. Counted even when a response
     # fails to parse or the run errors out — spend happened either way.
@@ -116,6 +119,7 @@ class ResearchRun:
             "stages": self.stages,
             "raw_dir": self.raw_dir,
             "error": self.error,
+            "llm_error": self.llm_error,
             "llm_usage": self.llm_usage,
             "cache_usage": self.cache_usage,
         }
@@ -713,6 +717,10 @@ class ResearchOrchestrator:
             llm_out = extract_with_llm(query, [r.to_dict() for r in results])
             if llm_out is not None:
                 self._accrue_llm_usage(run, llm_out)
+            else:
+                err = last_llm_error()
+                if err and not run.llm_error:
+                    run.llm_error = err
             if llm_out and llm_out.used:
                 llm_claims = []
                 for row in llm_out.lineage:

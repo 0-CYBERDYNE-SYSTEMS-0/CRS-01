@@ -2,10 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Fonts load via next/font in app/layout.tsx — no Google Fonts @import here
-   (it double-loaded Inter). */
+/* Self-hosted Inter & EB Garamond load via @fontsource in app/layout.tsx —
+   zero build-time Google Fonts network dependency in CI. */
 
 :root {
+  --font-inter: "Inter", system-ui, -apple-system, sans-serif;
+  --font-eb-garamond: "EB Garamond", Georgia, serif;
   /* CRS-01 Design Tokens — Earth Palette */
   --bg-deep: #0F2A1F;
   --bg-surface: #1F3A2F;

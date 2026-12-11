@@ -194,6 +194,7 @@ function WorkspaceInner() {
   const [researchSources, setResearchSources] = useState<ResearchSource[]>([]);
   const [researching, setResearching] = useState(false);
   const [researchError, setResearchError] = useState<string | null>(null);
+  const [researchLlmError, setResearchLlmError] = useState<string | null>(null);
   const [researchProvider, setResearchProvider] = useState<string | null>(null);
   const [researchFromLedger, setResearchFromLedger] = useState(false);
   const [researchStages, setResearchStages] = useState<StageInfo[] | null>(null);
@@ -225,6 +226,7 @@ function WorkspaceInner() {
     // immediately instead of being blocked by the previous strain's run.
     researchingRef.current = false;
     setResearchError(null);
+    setResearchLlmError(null);
     setResearchProvider(null);
     setResearchFromLedger(false);
     setResearchStages(null);
@@ -374,6 +376,19 @@ function WorkspaceInner() {
     };
   }, [kbVersion]);
 
+  // ── Esc closes the System Status popover ──────────────────────────
+  useEffect(() => {
+    if (!healthOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setHealthOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [healthOpen]);
+
   // ── Esc closes the node detail card ────────────────────────────────
   useEffect(() => {
     if (!selectedId) return;
@@ -399,6 +414,7 @@ function WorkspaceInner() {
 
       setResearching(true);
       setResearchError(null);
+      setResearchLlmError(null);
       setResearchClaims(null);
       setResearchSources([]);
       setResearchProvider(null);
@@ -418,6 +434,7 @@ function WorkspaceInner() {
       // back to ANECDOTAL at render time; the frontend never re-derives.
       setResearchClaims(run.lineage_claims);
       setResearchSources(run.sources_visited ?? []);
+      setResearchLlmError(run.llm_error ?? null);
       setResearchFromLedger(false);
 
       setResearchProvider(run.providers_used.join("+"));
@@ -445,6 +462,11 @@ function WorkspaceInner() {
       fetchPendingParents(200)
         .then((r) => {
           if (!isStale()) setPendingData(r);
+        })
+        .catch(() => {});
+      fetchGraphStats()
+        .then((s) => {
+          if (!isStale()) setGraphStats(s);
         })
         .catch(() => {});
     } catch (e: unknown) {
@@ -526,6 +548,7 @@ function WorkspaceInner() {
   const handleResearchDismiss = useCallback(() => {
     setResearchClaims(null);
     setResearchError(null);
+    setResearchLlmError(null);
     setResearchProvider(null);
     setResearchStages(null);
     setPanelOpen(false);
@@ -589,6 +612,7 @@ function WorkspaceInner() {
       sourcesVisited={researchSources}
       loading={researching}
       error={researchError}
+      llmError={researchLlmError}
       provider={researchProvider ?? undefined}
       fromLedger={researchFromLedger}
       stages={researchStages ?? undefined}
@@ -651,13 +675,13 @@ function WorkspaceInner() {
       </div>
 
       <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
-        <div className="min-w-0 flex-1 sm:max-w-[280px]">
+        <div className="min-w-0 flex-1 sm:max-w-[300px]">
           <SearchAutocomplete
             value={searchValue}
             onChange={setSearchValue}
             onSubmit={handleSearchSubmit}
             onSelectMatch={handleAutocompleteSelect}
-            placeholder="Strain name or breeder handle…"
+            placeholder="Search strain or alias…"
           />
         </div>
         {healthStatus && (
@@ -689,7 +713,7 @@ function WorkspaceInner() {
             <div
               role="dialog"
               aria-label="System health and knowledge base status"
-              className="absolute right-0 top-full z-50 mt-2 w-[260px] rounded-xl border border-[var(--border)] bg-[#0F2A1F] p-3.5 text-xs shadow-2xl"
+              className="absolute right-0 top-full z-50 mt-2 w-[290px] max-w-[calc(100vw-1.5rem)] rounded-xl border border-[var(--border)] bg-[#0F2A1F] p-3.5 text-xs shadow-2xl"
             >
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[9.5px] uppercase tracking-[0.16em] text-[var(--accent)]">
@@ -698,6 +722,7 @@ function WorkspaceInner() {
                 <button
                   type="button"
                   onClick={() => setHealthOpen(false)}
+                  aria-label="Close system status"
                   className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   ✕
@@ -717,32 +742,113 @@ function WorkspaceInner() {
                 {healthStatus?.version ? ` · v${healthStatus.version}` : ""}
               </div>
               {graphStats && (
-                <div className="mb-3 grid grid-cols-2 gap-1.5 text-[10.5px] text-[var(--text-muted)]">
-                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
-                    <span className="font-mono text-[var(--text-primary)]">
-                      {graphStats.nodeTypes?.Strain ?? 0}
-                    </span>{" "}
-                    strains
+                <>
+                  <div className="mb-2.5 grid grid-cols-2 gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.nodeTypes?.Strain ?? 0}
+                      </span>{" "}
+                      strains
+                    </div>
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.totalEdges}
+                      </span>{" "}
+                      edges
+                    </div>
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.totalSources}
+                      </span>{" "}
+                      sources
+                    </div>
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.pendingParentObservations}
+                      </span>{" "}
+                      pending obs
+                    </div>
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.researchRuns}
+                      </span>{" "}
+                      runs
+                    </div>
+                    <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {graphStats.llmSpend?.calls ?? 0}
+                      </span>{" "}
+                      LLM calls
+                    </div>
                   </div>
-                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
-                    <span className="font-mono text-[var(--text-primary)]">
-                      {graphStats.totalEdges}
-                    </span>{" "}
-                    edges
-                  </div>
-                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
-                    <span className="font-mono text-[var(--text-primary)]">
-                      {graphStats.totalSources}
-                    </span>{" "}
-                    sources
-                  </div>
-                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]/40 px-2 py-1">
-                    <span className="font-mono text-[var(--text-primary)]">
-                      {graphStats.pendingParentObservations}
-                    </span>{" "}
-                    pending obs
-                  </div>
-                </div>
+                  {graphStats.runtime && (
+                    <div className="mb-3 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)]/30 p-2.5 text-[10px]">
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <span className="uppercase tracking-[0.14em] text-[var(--text-faint)]">
+                          Research pipeline
+                        </span>
+                        <span
+                          className="rounded-full border px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-[0.1em]"
+                          style={{
+                            color:
+                              graphStats.runtime.llm.status === "error"
+                                ? "var(--trust-contradicted)"
+                                : graphStats.runtime.llm.status === "ok"
+                                ? "var(--trust-community)"
+                                : "var(--trust-anecdotal)",
+                            borderColor:
+                              graphStats.runtime.llm.status === "error"
+                                ? "var(--trust-contradicted)"
+                                : graphStats.runtime.llm.status === "ok"
+                                ? "var(--trust-community)"
+                                : "var(--border)",
+                          }}
+                        >
+                          LLM{" "}
+                          {graphStats.runtime.llm.status === "error"
+                            ? "degraded"
+                            : graphStats.runtime.llm.status === "ok"
+                            ? "ready"
+                            : "off"}
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-[var(--text-muted)]">
+                        <div>
+                          Search:{" "}
+                          <span className="text-[var(--text-primary)]">
+                            {graphStats.runtime.providers.join(" + ") || "none"}
+                          </span>
+                          {graphStats.runtime.searxngConfigured && (
+                            <span className="text-[var(--text-faint)]">
+                              {" "}
+                              ({graphStats.runtime.searxngEngines})
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          Extractor:{" "}
+                          <span className="text-[var(--text-primary)]">
+                            {graphStats.runtime.llm.configured
+                              ? graphStats.runtime.llm.model
+                              : "regex only"}
+                          </span>
+                        </div>
+                      </div>
+                      {graphStats.runtime.llm.lastError && (
+                        <div
+                          className="mt-2 rounded border px-2 py-1.5 text-[9.5px] leading-snug"
+                          style={{
+                            borderColor: "var(--trust-contradicted)",
+                            color: "var(--text-primary)",
+                            background: "rgba(239,68,68,0.12)",
+                          }}
+                        >
+                          {graphStats.runtime.llm.lastError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -847,13 +953,13 @@ function WorkspaceInner() {
               />
             )}
 
-            {/* Genuine 404 — not in the KB yet. */}
+            {/* Genuine 404 or 0-claim live research with no neighborhood graph yet. */}
             {neighborhoodError &&
               !neighborhoodOutage &&
               !researchError &&
               !neighborhood &&
               !researching &&
-              !researchClaims && (
+              (!researchClaims || researchClaims.length === 0) && (
               <EmptyState
                 strain={activeStrain}
                 onRetry={handleRetry}

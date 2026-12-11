@@ -1,24 +1,14 @@
 import type { Metadata } from "next";
-import { Inter, EB_Garamond } from "next/font/google";
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/eb-garamond/400.css";
+import "@fontsource/eb-garamond/500.css";
+import "@fontsource/eb-garamond/400-italic.css";
+import "@fontsource/eb-garamond/500-italic.css";
 import { TRUST_TIER_META } from "@/lib/types";
 import "@/styles/globals.css";
 
 const FAVICON = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230F2A1F'/><text x='16' y='22' text-anchor='middle' font-size='18' fill='${TRUST_TIER_META.VERIFIED.color.replace("#", "%23")}'>S</text></svg>`;
-
-const inter = Inter({
-  subsets: ["latin"],
-  weight: ["400", "500"],
-  display: "swap",
-  variable: "--font-inter",
-});
-
-const ebGaramond = EB_Garamond({
-  subsets: ["latin"],
-  weight: ["400", "500"],
-  style: ["normal", "italic"],
-  display: "swap",
-  variable: "--font-eb-garamond",
-});
 
 export const metadata: Metadata = {
   title: "CRS-01 — Cannabis Research Sentinel",
@@ -35,7 +25,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${inter.variable} ${ebGaramond.variable} dark`}
+      className="dark"
       suppressHydrationWarning
     >
       <head>

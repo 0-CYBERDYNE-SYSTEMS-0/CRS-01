@@ -77,4 +77,19 @@ async def get_graph_stats():
             "hit_rate": None,
             "ttl_seconds": 0,
         }
+    import os
+
+    from ...config import settings
+    from ...ingestion.research.llm_extractor import llm_status
+    from ...ingestion.research.providers import get_research_providers
+
+    searxng_url = os.environ.get("SEARXNG_URL", "").strip()
+    searxng_engines = os.environ.get("SEARXNG_ENGINES", "").strip()
+    payload["runtime"] = {
+        "providers": [p.name for p in get_research_providers()],
+        "searxng_configured": bool(searxng_url),
+        "searxng_engines": searxng_engines or "general",
+        "wayback_autolookup": bool(settings.wayback_autolookup),
+        "llm": llm_status(),
+    }
     return payload

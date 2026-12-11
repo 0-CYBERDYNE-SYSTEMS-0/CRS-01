@@ -388,6 +388,8 @@ export async function fetchGraphStats(): Promise<GraphStatsResponse> {
   const res = await fetch(`${API_BASE}/graph/stats`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Graph stats failed: ${res.status}`);
   const d = await res.json();
+  const rt = d.runtime;
+  const llm = rt?.llm;
   return {
     totalNodes: d.total_nodes ?? 0,
     totalEdges: d.total_edges ?? 0,
@@ -397,6 +399,44 @@ export async function fetchGraphStats(): Promise<GraphStatsResponse> {
     pendingParentObservations: d.pending_parent_observations ?? 0,
     nodeTypes: d.node_types ?? {},
     trustDistribution: d.trust_distribution ?? {},
+    llmSpend: d.llm_spend
+      ? {
+          calls: d.llm_spend.calls ?? 0,
+          promptTokens: d.llm_spend.prompt_tokens ?? 0,
+          completionTokens: d.llm_spend.completion_tokens ?? 0,
+          totalTokens: d.llm_spend.total_tokens ?? 0,
+        }
+      : undefined,
+    providerCache: d.provider_cache
+      ? {
+          hits: d.provider_cache.hits ?? 0,
+          misses: d.provider_cache.misses ?? 0,
+          stores: d.provider_cache.stores ?? 0,
+          entries: d.provider_cache.entries ?? 0,
+          hitRate: d.provider_cache.hit_rate ?? null,
+          ttlSeconds: d.provider_cache.ttl_seconds ?? 0,
+        }
+      : undefined,
+    runtime: rt
+      ? {
+          providers: Array.isArray(rt.providers) ? rt.providers : [],
+          searxngConfigured: Boolean(rt.searxng_configured),
+          searxngEngines: String(rt.searxng_engines ?? "general"),
+          waybackAutolookup: Boolean(rt.wayback_autolookup),
+          llm: {
+            configured: Boolean(llm?.configured),
+            model: llm?.model ?? null,
+            host: llm?.host ?? null,
+            status:
+              llm?.status === "error" || llm?.status === "ok"
+                ? llm.status
+                : "unconfigured",
+            lastError: llm?.last_error ?? null,
+            lastErrorAt: llm?.last_error_at ?? null,
+            lastOkAt: llm?.last_ok_at ?? null,
+          },
+        }
+      : undefined,
   };
 }
 
@@ -481,6 +521,7 @@ export interface ResearchRun {
   strain_meta: Record<string, Record<string, unknown>>;
   raw_dir?: string | null;
   error?: string | null;
+  llm_error?: string | null;
 }
 
 export interface ResearchSubmitResponse {

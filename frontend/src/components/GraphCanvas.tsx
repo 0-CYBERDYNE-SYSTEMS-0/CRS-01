@@ -89,6 +89,37 @@ function nodeBox(n: NeighborhoodNode): { w: number; h: number } {
   return { w: 112, h: 36 };
 }
 
+// ── Disputed-node predicate (hidden by default per AGENTS.md) ───────
+// A non-center node is treated as disputed when its own trust tier is
+// CONTRADICTED, or when every non-claim (CHILD_OF) edge touching it is a
+// disagreement. Ignoring ABOUT_STRAIN edges prevents a contradicted strain's
+// own claim links from defeating the default-hidden rule (e.g. Chemdog 91 on GMO).
+function getDisputedHiddenIds(response: NeighborhoodResponse): Set<string> {
+  const centerId = response.center_node_id;
+  const lineageAgreements = new Map<string, string[]>();
+  for (const e of response.edges) {
+    if (e.type === "ABOUT_STRAIN") continue;
+    const ag = e.data?.agreement || "single_source";
+    for (const nid of [e.source, e.target]) {
+      if (!lineageAgreements.has(nid)) lineageAgreements.set(nid, []);
+      lineageAgreements.get(nid)!.push(ag);
+    }
+  }
+  const hidden = new Set<string>();
+  for (const n of response.nodes) {
+    if (n.id === centerId) continue;
+    if (n.data.trust_tier === "CONTRADICTED") {
+      hidden.add(n.id);
+      continue;
+    }
+    const ags = lineageAgreements.get(n.id);
+    if (ags && ags.length > 0 && ags.every((a) => a === "disagreement")) {
+      hidden.add(n.id);
+    }
+  }
+  return hidden;
+}
+
 // ── Sector placement by real relation OR fallback heuristic ──────────
 function bucketNodes(
   nodes: NeighborhoodNode[],
@@ -96,32 +127,9 @@ function bucketNodes(
   showDisagreements: boolean
 ): Record<SectorId, NeighborhoodNode[]> {
   const centerId = response.center_node_id;
-  const disagreements = new Set<string>();
-  for (const e of response.edges) {
-    if (e.data?.agreement === "disagreement") {
-      disagreements.add(e.source);
-      disagreements.add(e.target);
-    }
-  }
-
-  // Mark for exclusion: nodes ONLY reachable through disagreement edges.
-  const excluded = new Set<string>();
-  if (!showDisagreements) {
-    const nodeAgreements = new Map<string, string[]>();
-    for (const e of response.edges) {
-      const ag = e.data?.agreement || "single_source";
-      for (const nid of [e.source, e.target]) {
-        if (!nodeAgreements.has(nid)) nodeAgreements.set(nid, []);
-        nodeAgreements.get(nid)!.push(ag);
-      }
-    }
-    for (const [nid, ags] of nodeAgreements) {
-      if (nid === centerId) continue;
-      if (ags.every((a) => a === "disagreement")) {
-        excluded.add(nid);
-      }
-    }
-  }
+  const excluded = showDisagreements
+    ? new Set<string>()
+    : getDisputedHiddenIds(response);
 
   const buckets: Record<SectorId, NeighborhoodNode[]> = {
     parent: [], sibling: [], breeder: [], claim: [],
@@ -781,9 +789,14 @@ export default function GraphCanvas({
     [response, showDisagreements]
   );
 
+  const disputedHiddenCount = useMemo(
+    () => getDisputedHiddenIds(response).size,
+    [response]
+  );
   const disagreementCount = response.edges.filter(
     (e) => e.data?.agreement === "disagreement"
   ).length;
+  const hasAnyDisputed = disputedHiddenCount > 0 || disagreementCount > 0;
 
   const vbCenterX = bounds.x + bounds.width / 2;
   const vbCenterY = bounds.y + bounds.height / 2;
@@ -897,6 +910,8 @@ export default function GraphCanvas({
             display: "block",
             cursor: dragState.current ? "grabbing" : zoom > MIN_ZOOM ? "grab" : "default",
             touchAction: "none",
+            userSelect: "none",
+            WebkitUserSelect: "none",
           }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -920,10 +935,11 @@ export default function GraphCanvas({
 
         {/* ── Top-left chrome: disputes toggle + status ──────────── */}
         <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col items-start gap-1.5 sm:left-3.5 sm:top-3.5">
-          {disagreementCount > 0 && (
+          {disputedHiddenCount > 0 && (
             <button
               type="button"
               onClick={() => setShowDisagreements((v) => !v)}
+              aria-pressed={showDisagreements}
               className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] uppercase tracking-[0.1em] transition-colors"
               style={{
                 borderColor: showDisagreements ? TIER_CONTRADICTED : BORDER,
@@ -937,7 +953,7 @@ export default function GraphCanvas({
                 style={{ background: showDisagreements ? TIER_CONTRADICTED : TEXT_FAINT }}
                 aria-hidden
               />
-              {disagreementCount} disput{disagreementCount === 1 ? "e" : "es"}
+              {showDisagreements ? "Hide" : "Show"} {disputedHiddenCount} disputed
             </button>
           )}
           {status && (
@@ -1007,7 +1023,7 @@ export default function GraphCanvas({
             <span className="h-2 w-2 rounded-full" style={{ background: TIER_ANECDOTAL }} />
             Anecdotal (1 source)
           </span>
-          {disagreementCount > 0 && (
+          {hasAnyDisputed && (
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full" style={{ background: TIER_CONTRADICTED }} />
               Disagreed
